@@ -161,14 +161,46 @@ const decodeStoredRow = (
 ): Effect.Effect<SessionMessage.Info | SessionStored.User, MessageDecodeError> =>
   row.type === "user" ? decodeStoredUser(rowInput(row)).pipe(Effect.mapError(decodeError(row))) : decodeMessageRow(row)
 
+/**
+ * Decoded messages memoized by row identity and content. A long conversation is read repeatedly
+ * (recent window, by id, after each append), and the row's serialized shape is enough to know the
+ * decode is identical. Bounded so a session cannot retain an unbounded transcript here.
+ */
+const decodedMessageRows = new WeakMap<object, Map<string, SessionMessage.Info>>()
+const decodedMessageRowsLimit = 1024
+
+const decodeRowCached = Effect.fnUntraced(function* (db: DatabaseService, row: typeof SessionMessageTable.$inferSelect) {
+  // Rows carrying media refs depend on blob bytes and are never cached. Plain user rows are
+  // written once; a content-keyed entry only avoids re-running schema decode.
+  if ("files" in row.data || "content" in row.data) return yield* decodeMessageRow(row)
+  const key = `${row.id}\u0000${row.type}\u0000${JSON.stringify(row.data)}`
+  const cache = decodedMessageRows.get(db) ?? new Map<string, SessionMessage.Info>()
+  decodedMessageRows.set(db, cache)
+  const cached = cache.get(key)
+  if (cached) {
+    cache.delete(key)
+    cache.set(key, cached)
+    return cached
+  }
+  const message = yield* decodeMessageRow(row)
+  cache.set(key, message)
+  if (cache.size > decodedMessageRowsLimit) {
+    const oldest = cache.keys().next()
+    if (!oldest.done) cache.delete(oldest.value)
+  }
+  return message
+})
+
 /** Decodes rows after restoring media stored in `blob`. Reads that return media must use this. */
 export const decodeMessageRows = Effect.fnUntraced(function* (
   db: DatabaseService,
   rows: ReadonlyArray<typeof SessionMessageTable.$inferSelect>,
 ) {
-  return yield* Effect.forEach(yield* SessionBlob.hydrate(db, yield* withParts(db, rows)), decodeMessageRow, {
-    concurrency: 1,
-  })
+  return yield* Effect.forEach(
+    yield* SessionBlob.hydrate(db, yield* withParts(db, rows)),
+    (row) => decodeRowCached(db, row),
+    { concurrency: 1 },
+  )
 })
 
 /** {@link decodeMessageRows} for one row. */

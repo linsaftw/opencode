@@ -111,8 +111,8 @@ const layer = Layer.effect(
     const bus = yield* Bus.Service
     const withBuffered = <M extends SessionMessage.Info | SessionMessage.MediaInfo>(
       sessionID: Session.ID,
-      messages: ReadonlyArray<M>,
-    ) => SessionHistory.overlayBufferedDeltas(messages, bus.buffer.snapshot(sessionID))
+      messages: M[],
+    ) => SessionHistory.overlayBufferedDeltas(messages, bus.buffer.snapshot(sessionID)) as M[]
     const flushDurable = (sessionID: Session.ID) =>
       bus.buffer.pendingDurable(sessionID) ? bus.buffer.barrier(sessionID) : Effect.void
 
@@ -206,16 +206,12 @@ const layer = Layer.effect(
       messages: Effect.fn("SessionStore.messages")(function* (input) {
         yield* flushDurable(input.sessionID)
         const messages = yield* SessionHistory.decodeMessageRows(db, yield* messageRows(input))
-        return withBuffered(input.sessionID, messages).map((message: SessionMessage.Info) =>
-          LiveToolMetadata.overlay(message),
-        )
+        return LiveToolMetadata.overlayAll(withBuffered(input.sessionID, messages))
       }),
       messagesWithRefs: Effect.fn("SessionStore.messagesWithRefs")(function* (input) {
         yield* flushDurable(input.sessionID)
         const messages = yield* SessionHistory.decodeMessageRowsWithRefs(db, yield* messageRows(input))
-        return withBuffered(input.sessionID, messages).map((message: SessionMessage.MediaInfo) =>
-          LiveToolMetadata.overlay(message),
-        )
+        return LiveToolMetadata.overlayAll(withBuffered(input.sessionID, messages))
       }),
       context: Effect.fn("SessionStore.context")((sessionID) =>
         SessionHistory.load(db, sessionID, "latest").pipe(

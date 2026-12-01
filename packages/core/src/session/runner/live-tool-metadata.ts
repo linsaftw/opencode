@@ -33,6 +33,18 @@ export function overlay(message: SessionMessage.Info | SessionMessage.MediaInfo)
   return { ...message, content: message.content.map((part) => overlayPart(part, calls)) }
 }
 
+/** {@link overlay} for a page of messages, avoiding a copy when no call is running anywhere. */
+export function overlayAll<M extends SessionMessage.Info | SessionMessage.MediaInfo>(messages: M[]): M[]
+export function overlayAll<M extends SessionMessage.Info | SessionMessage.MediaInfo>(
+  messages: ReadonlyArray<M>,
+): ReadonlyArray<M>
+export function overlayAll<M extends SessionMessage.Info | SessionMessage.MediaInfo>(
+  messages: ReadonlyArray<M>,
+): ReadonlyArray<M> {
+  if (live.size === 0 || !messages.some((message) => message.type === "assistant")) return messages
+  return messages.map((message) => overlay(message) as M)
+}
+
 function overlayPart(part: SessionMessage.AssistantContent, calls: Map<string, Tool.Metadata>) {
   if (part.type !== "tool" || part.state.status !== "running") return part
   const metadata = calls.get(part.id)
