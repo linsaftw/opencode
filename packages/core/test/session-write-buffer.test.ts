@@ -5,11 +5,20 @@ import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { EventTable } from "@opencode/core/event/sql"
+import { ProjectTable } from "@opencode/core/project/sql"
 import { Session } from "@opencode/core/session"
 import { SessionHistory } from "@opencode/core/session/history"
 import { SessionMessage } from "@opencode/core/session/message"
+import { SessionProjector } from "@opencode/core/session/projector"
+import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
+import { SessionStore } from "@opencode/core/session/store"
 import { SessionWriteBuffer } from "@opencode/core/session/write-buffer"
+import { Agent } from "@opencode/schema/agent"
 import { Event } from "@opencode/schema/event"
+import { Model } from "@opencode/schema/model"
+import { Project } from "@opencode/schema/project"
+import { Provider } from "@opencode/schema/provider"
+import { AbsolutePath } from "@opencode/schema/schema"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { testEffect } from "./lib/effect"
@@ -20,8 +29,55 @@ const it = testEffect(
   ]),
 )
 
+const itStore = testEffect(
+  AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionStore.node]), [
+    Bus.node.replace(Bus.configured({ persist: true })),
+  ]),
+)
+
 const sessionID = Session.ID.make("ses_write_buffer")
 const messageID = SessionMessage.ID.make("msg_write_buffer")
+const otherSessionID = Session.ID.make("ses_write_buffer_other")
+const assistantModel = { providerID: Provider.ID.make("anthropic"), id: Model.ID.make("claude-sonnet-4-5") }
+const directory = AbsolutePath.make("/project")
+
+/** A persisted session plus the database and bus, for store-level read tests. */
+const seedSession = Effect.gen(function* () {
+  const database = yield* Database.Service
+  const bus = yield* Bus.Service
+  yield* database.db
+    .insert(ProjectTable)
+    .values({ id: Project.ID.global, worktree: directory, sandboxes: [] })
+    .run()
+  yield* bus.publish(SessionEvent.Created, {
+    sessionID,
+    projectID: Project.ID.global,
+    location: { directory },
+    slug: "write-buffer-test",
+    version: "test",
+  })
+  return { database, bus }
+})
+
+/** An assistant row the way an older build wrote it: inline content, no part rows. */
+const insertInlineAssistant = (database: Database.Interface, text: string) =>
+  database.db
+    .insert(SessionMessageTable)
+    .values({
+      id: messageID,
+      session_id: sessionID,
+      seq: 0,
+      type: "assistant",
+      time_created: 0,
+      time_updated: 0,
+      data: {
+        agent: Agent.ID.make("build"),
+        model: assistantModel,
+        content: [{ type: "text", text }],
+        time: { created: 0 },
+      },
+    })
+    .run()
 const delta = (value: string, ordinal = 0) => ({
   sessionID,
   assistantMessageID: messageID,
@@ -121,6 +177,35 @@ describe("session write buffer", () => {
       yield* buffer.barrier(sessionID)
     }),
   )
+
+  it.effect("snapshot reports a deterministic id once", () =>
+    Effect.gen(function* () {
+      const { buffer, gate } = yield* blockedBuffer()
+      yield* buffer.append(sessionID, SessionEvent.Text.Delta, delta("a"), { key: "fragment:0" })
+      yield* buffer.append(sessionID, SessionEvent.Text.Delta, delta("a"), { key: "fragment:0" })
+      expect(buffer.pending(sessionID).count).toBe(2)
+      expect(buffer.snapshot(sessionID).length).toBe(1)
+      yield* Deferred.succeed(gate, undefined)
+      yield* buffer.barrier(sessionID)
+    }),
+  )
+
+  it.effect("a barrier on one session drains other sessions sharing the writer", () =>
+    Effect.gen(function* () {
+      const { buffer, gate, batches } = yield* blockedBuffer()
+      yield* buffer.append(sessionID, SessionEvent.Text.Delta, delta("a"))
+      yield* buffer.append(otherSessionID, SessionEvent.Text.Delta, { ...delta("b"), sessionID: otherSessionID })
+      const barrier = yield* Effect.forkScoped(buffer.barrier(sessionID))
+      yield* Effect.yieldNow
+      expect(buffer.pending(sessionID).count).toBe(1)
+      expect(buffer.pending(otherSessionID).count).toBe(1)
+      yield* Deferred.succeed(gate, undefined)
+      yield* Fiber.join(barrier)
+      expect(buffer.pending(sessionID).count).toBe(0)
+      expect(buffer.pending(otherSessionID).count).toBe(0)
+      expect(batches).toEqual([2])
+    }),
+  )
 })
 
 describe("bus batched commit", () => {
@@ -200,6 +285,23 @@ describe("bus batched commit", () => {
       expect(rows[0].id).toBe(duplicateID)
     }),
   )
+
+  it.effect("flushes buffered fragments before a durable step boundary", () =>
+    Effect.gen(function* () {
+      const bus = yield* Bus.Service
+      const seen: string[] = []
+      yield* bus.listen((event) =>
+        Effect.sync(() => {
+          if (event.type === SessionEvent.Text.Delta.type || event.type === SessionEvent.Step.FirstToken.type)
+            seen.push(event.type)
+        }),
+      )
+      yield* bus.buffer.append(sessionID, SessionEvent.Text.Delta, delta("a"))
+      yield* bus.buffer.barrier(sessionID)
+      yield* bus.publish(SessionEvent.Step.FirstToken, { sessionID, assistantMessageID: messageID })
+      expect(seen).toEqual([SessionEvent.Text.Delta.type, SessionEvent.Step.FirstToken.type])
+    }),
+  )
 })
 
 describe("history read-your-writes overlay", () => {
@@ -232,6 +334,61 @@ describe("history read-your-writes overlay", () => {
       if (merged.type !== "assistant") return
       expect(merged.content[0]).toEqual({ type: "text", text: "hello" })
       expect(merged.content[1]).toEqual({ type: "reasoning", text: "why?" })
+    }),
+  )
+})
+
+describe("store read-your-writes overlay", () => {
+  itStore.effect("messages, context and message see buffered deltas before the flush", () =>
+    Effect.gen(function* () {
+      const { database, bus } = yield* seedSession
+      yield* insertInlineAssistant(database, "hel")
+      yield* bus.buffer.append(sessionID, SessionEvent.Text.Delta, delta("lo"))
+      const store = yield* SessionStore.Service
+      const text = (message: SessionMessage.Info | undefined) =>
+        message?.type === "assistant" && message.content[0]?.type === "text" ? message.content[0].text : undefined
+      expect(text((yield* store.messages({ sessionID }))[0])).toBe("hello")
+      expect(text((yield* store.context(sessionID))[0])).toBe("hello")
+      expect(text((yield* store.message(messageID))?.message)).toBe("hello")
+    }),
+  )
+
+  itStore.effect("does not duplicate projected parts for a retried deterministic id", () =>
+    Effect.gen(function* () {
+      const { database, bus } = yield* seedSession
+      yield* database.db
+        .insert(SessionMessageTable)
+        .values({
+          id: messageID,
+          session_id: sessionID,
+          seq: 0,
+          type: "assistant",
+          time_created: 0,
+          time_updated: 0,
+          data: {
+            agent: Agent.ID.make("build"),
+            model: assistantModel,
+            content: [],
+            time: { created: 0 },
+          },
+        })
+        .run()
+      const eventID = Event.ID.make("evt_buffer_text_started_1")
+      const data = { sessionID, assistantMessageID: messageID, ordinal: 0 }
+      yield* bus.buffer.append(sessionID, SessionEvent.Text.Started, data, { id: eventID })
+      yield* bus.buffer.append(sessionID, SessionEvent.Text.Started, data, { id: eventID })
+      yield* bus.buffer.barrier(sessionID)
+      const parts = () =>
+        database.db
+          .select()
+          .from(SessionPartTable)
+          .where(eq(SessionPartTable.message_id, messageID))
+          .all()
+      expect((yield* parts()).length).toBe(1)
+      // A retry after the first flush must not append a second text part.
+      yield* bus.buffer.append(sessionID, SessionEvent.Text.Started, data, { id: eventID })
+      yield* bus.buffer.barrier(sessionID)
+      expect((yield* parts()).length).toBe(1)
     }),
   )
 })

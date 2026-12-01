@@ -53,7 +53,13 @@ const ForkBatchSize = 500
 const insertParts = (db: DatabaseService, rows: ReadonlyArray<typeof SessionPartTable.$inferInsert>) =>
   Effect.forEach(
     DatabaseBatch.insertBatches(SessionPartTable, rows),
-    (batch) => db.insert(SessionPartTable).values(batch).run().pipe(Effect.orDie),
+    (batch) =>
+      db
+        .insert(SessionPartTable)
+        .values(batch)
+        .onConflictDoNothing()
+        .run()
+        .pipe(Effect.orDie),
     { discard: true },
   )
 
@@ -726,6 +732,7 @@ function partRowWrites(db: DatabaseService, event: MessageEvent): Writes {
             time_updated: event.created,
             data,
           })
+          .onConflictDoNothing()
           .run()
           .pipe(Effect.orDie)
         yield* SessionBlob.recordRefs(db, owner, { content: [data] })

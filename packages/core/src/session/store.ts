@@ -6,6 +6,7 @@ import { Project } from "@opencode/schema/project"
 import { Workspace } from "@opencode/schema/workspace"
 import { AbsolutePath, PositiveInt, RelativePath } from "@opencode/schema/schema"
 import { Database } from "../database/database.js"
+import { Bus } from "../bus.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { SessionHistory } from "./history.js"
 import { MessageDecodeError } from "./error.js"
@@ -105,6 +106,13 @@ const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
     const { db } = yield* Database.Service
+    // Reads fold buffered stream fragments before they reach the bus, so a reader racing
+    // the buffer sees the content it would after the flush. Durable rows stay authoritative.
+    const bus = yield* Bus.Service
+    const withBuffered = <M extends SessionMessage.Info | SessionMessage.MediaInfo>(
+      sessionID: Session.ID,
+      messages: ReadonlyArray<M>,
+    ) => SessionHistory.overlayBufferedDeltas(messages, bus.buffer.snapshot(sessionID))
 
     /** One page of a session's message rows, oldest first within the page when paging backwards. */
     const messageRows = Effect.fnUntraced(function* (input: MessagesInput) {
@@ -194,16 +202,22 @@ const layer = Layer.effect(
         return (direction === "previous" ? rows.toReversed() : rows).map((row) => fromRow(row))
       }),
       messages: Effect.fn("SessionStore.messages")(function* (input) {
-        return (yield* SessionHistory.decodeMessageRows(db, yield* messageRows(input))).map((message) =>
+        const messages = yield* SessionHistory.decodeMessageRows(db, yield* messageRows(input))
+        return withBuffered(input.sessionID, messages).map((message: SessionMessage.Info) =>
           LiveToolMetadata.overlay(message),
         )
       }),
       messagesWithRefs: Effect.fn("SessionStore.messagesWithRefs")(function* (input) {
-        return (yield* SessionHistory.decodeMessageRowsWithRefs(db, yield* messageRows(input))).map(
-          LiveToolMetadata.overlay,
+        const messages = yield* SessionHistory.decodeMessageRowsWithRefs(db, yield* messageRows(input))
+        return withBuffered(input.sessionID, messages).map((message: SessionMessage.MediaInfo) =>
+          LiveToolMetadata.overlay(message),
         )
       }),
-      context: Effect.fn("SessionStore.context")((sessionID) => SessionHistory.load(db, sessionID, "latest")),
+      context: Effect.fn("SessionStore.context")((sessionID) =>
+        SessionHistory.load(db, sessionID, "latest").pipe(
+          Effect.map((messages) => [...withBuffered(sessionID, messages)]),
+        ),
+      ),
       lastAssistantAfter: Effect.fn("SessionStore.lastAssistantAfter")(function* (input) {
         let cursorSeq: number | undefined
         while (true) {
@@ -234,13 +248,17 @@ const layer = Layer.effect(
         const row = yield* messageRow(messageID)
         if (!row) return undefined
         const [message] = yield* SessionHistory.decodeMessageRows(db, [row]).pipe(Effect.orDie)
-        return message && { sessionID: row.session_id, message: LiveToolMetadata.overlay(message) }
+        if (!message) return undefined
+        const [merged] = withBuffered(row.session_id, [message])
+        return { sessionID: row.session_id, message: LiveToolMetadata.overlay(merged) }
       }),
       messageWithRefs: Effect.fn("SessionStore.messageWithRefs")(function* (messageID) {
         const row = yield* messageRow(messageID)
         if (!row) return undefined
         const [message] = yield* SessionHistory.decodeMessageRowsWithRefs(db, [row]).pipe(Effect.orDie)
-        return message && { sessionID: row.session_id, message: LiveToolMetadata.overlay(message) }
+        if (!message) return undefined
+        const [merged] = withBuffered(row.session_id, [message])
+        return { sessionID: row.session_id, message: LiveToolMetadata.overlay(merged) }
       }),
       listSuspended: Effect.fn("SessionStore.listSuspended")(function* () {
         return yield* db
@@ -303,7 +321,7 @@ const layer = Layer.effect(
   }),
 )
 
-export const node = makeGlobalNode({ service: Service, layer, deps: [Database.node] })
+export const node = makeGlobalNode({ service: Service, layer, deps: [Database.node, Bus.node] })
 
 // SQLite's LIKE folds case for ASCII only, and none of our drivers (bun, node, Durable Objects) ships ICU or lets us
 // register a lowercase function everywhere. GLOB is case-sensitive but supports character classes, so each cased

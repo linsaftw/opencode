@@ -235,7 +235,19 @@ export const make = (options: {
         while (session.flushed < target) yield* flushExclusive
       }).pipe(Effect.orDie)
 
-    const snapshot = (sessionID: string) => (sessions.get(sessionID)?.items ?? []).map(toPayload)
+    const snapshot = (sessionID: string) => {
+      const items = sessions.get(sessionID)?.items ?? []
+      // A retried append reuses its deterministic id; expose each id once so readers do not
+      // fold the same fragment twice before the batch that dedupes it reaches the bus.
+      const seen = new Set<Event.ID>()
+      const unique: BatchItem[] = []
+      for (const item of items) {
+        if (seen.has(item.id)) continue
+        seen.add(item.id)
+        unique.push(item)
+      }
+      return unique.map(toPayload)
+    }
 
     const pending = (sessionID?: string): Pending => {
       if (sessionID === undefined) return { count: globalCount, bytes: globalBytes }

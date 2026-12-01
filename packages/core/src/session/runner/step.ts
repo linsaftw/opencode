@@ -294,6 +294,8 @@ export const make = Effect.gen(function* () {
           yield* publisher.failIncompleteTools()
         }
 
+        // Every buffered fragment for this step must be durable before Step.Ended/Step.Failed.
+        yield* publisher.settle()
         const record = publisher.record()
         if (record.finish || record.failure) {
           const startSnapshot = yield* Fiber.join(pendingStartSnapshot)

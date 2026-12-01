@@ -434,6 +434,8 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
   }) {
     if (stepFailure === undefined) return
     const assistantMessageID = yield* startAssistant()
+    // A durable terminal step boundary must follow every buffered fragment it settles.
+    yield* sync()
     yield* bus.publish(SessionEvent.Step.Failed, {
       sessionID: input.sessionID,
       assistantMessageID,
@@ -621,6 +623,8 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
     progress,
     toolExecution,
     flush,
+    /** Flush buffered fragments before a durable step boundary. */
+    settle: sync,
     failAssistant,
     failTool,
     publishStepFailure,

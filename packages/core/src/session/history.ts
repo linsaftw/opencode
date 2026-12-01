@@ -330,10 +330,10 @@ const withRecentText = Effect.fnUntraced(function* (
  * folded onto the last matching part of their assistant message. Durable ended events
  * replace these parts once committed, so the overlay only has to cover the gap.
  */
-export const overlayBufferedDeltas = (
-  messages: ReadonlyArray<SessionMessage.Info>,
+export const overlayBufferedDeltas = <M extends SessionMessage.Info | SessionMessage.MediaInfo>(
+  messages: ReadonlyArray<M>,
   buffered: ReadonlyArray<Event.Payload>,
-): ReadonlyArray<SessionMessage.Info> => {
+): ReadonlyArray<M> => {
   if (buffered.length === 0) return messages
   const pending = new Map<SessionMessage.ID, { text: string; reasoning: string }>()
   for (const event of buffered) {
@@ -355,7 +355,7 @@ export const overlayBufferedDeltas = (
     const delta = pending.get(message.id)
     if (!delta) return message
     const withText = appendToLastPart(message.content, "text", delta.text)
-    return { ...message, content: appendToLastPart(withText, "reasoning", delta.reasoning) }
+    return { ...message, content: appendToLastPart(withText, "reasoning", delta.reasoning) } as M
   })
 }
 
