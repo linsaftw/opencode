@@ -259,6 +259,8 @@ export const DEFAULT_CHUNK_TIMEOUT_MS = 900_000
 
 /** One timeout setting without a default; invalid values are dropped. */
 export function timeout(value: unknown) {
+  // The common values are exactly the schema's accepted values; keep the decoder for anything exotic.
+  if (value === false || (typeof value === "number" && value > 0)) return value
   return Option.getOrUndefined(decodeTimeout(value))
 }
 
@@ -276,19 +278,35 @@ export function timeouts(settings: Readonly<Record<string, unknown>>, family?: s
   }
 }
 
-const decodeEncoding = Schema.decodeUnknownOption(Provider.Encoding)
-
 /** Request body encoding from provider or model settings; invalid values are dropped. */
 export function encoding(settings: Readonly<Record<string, unknown>>) {
-  return Option.getOrUndefined(decodeEncoding(settings.encoding))
+  // `Provider.Encoding` is a literal union, so only these exact strings decode successfully.
+  const value = settings.encoding
+  return value === "zstd" || value === "gzip" || value === "none" ? value : undefined
 }
 
 const decodeTls = Schema.decodeUnknownOption(Provider.Tls)
 
 /** Client certificate from provider settings. An empty `cert` or `key`, such as a missing `{file:}`, leaves it unset. */
 export function tls(settings: Readonly<Record<string, unknown>>) {
-  const value = Option.getOrUndefined(decodeTls(settings.tls))
-  return value?.cert && value.key ? value : undefined
+  const value = settings.tls
+  // The decoded struct keeps only cert/key/passphrase; avoid a schema decode for the ordinary plain object.
+  if (value !== null && typeof value === "object") {
+    const candidate = value as Record<string, unknown>
+    const cert = candidate.cert
+    const key = candidate.key
+    const passphrase = candidate.passphrase
+    if (
+      typeof cert === "string" &&
+      cert.length > 0 &&
+      typeof key === "string" &&
+      key.length > 0 &&
+      (passphrase === undefined || typeof passphrase === "string")
+    )
+      return passphrase === undefined ? { cert, key } : { cert, key, passphrase }
+  }
+  const decoded = Option.getOrUndefined(decodeTls(value))
+  return decoded?.cert && decoded.key ? decoded : undefined
 }
 
 export const Request = Provider.Request
@@ -496,7 +514,10 @@ const layer = Layer.effect(
     // Registrations may outlive a borrowed service layer; their later disposal must
     // not query dependencies that have already closed.
     yield* Effect.addFinalizer(() => State.shutdown(state.reload()))
-    let cached: { records: Snapshot["records"]; value: Snapshot } | undefined
+    // Keyed on the records map identity and the availability-relevant identity of each integration's
+    // first connection. A new records map or connection identity invalidates it; integration/credential
+    // events still trigger notify(), which re-reads through this function.
+    let cached: { records: Snapshot["records"]; connections: string; value: Snapshot } | undefined
     const snapshot = Effect.fn("Provider.snapshot")(function* () {
       while (true) {
         const revision = integrations.revision()
@@ -505,6 +526,14 @@ const layer = Layer.effect(
         const connections = yield* integrations.list()
         // Either fold can disable a plugin that also contributed to the other domain.
         if (revision !== integrations.revision() || records !== state.get()) continue
+        // Availability reads only the integration id, its connection count and the first connection's key.
+        const identity = connections
+          .map(
+            (integration) =>
+              `${integration.id}:${integration.connections.length}:${IntegrationConnection.key(integration.connections[0])}`,
+          )
+          .join("|")
+        if (cached?.records === records && cached.connections === identity) return cached.value
         const byID = new Map(connections.map((integration) => [integration.id, integration]))
         const available = Array.from(records.values()).filter((record) => {
           if (record.provider.activation === "disabled") return false
@@ -525,10 +554,12 @@ const layer = Layer.effect(
           cached?.records === records &&
           cached.value.available.length === available.length &&
           cached.value.available.every((record, index) => record === available[index])
-        )
+        ) {
+          cached.connections = identity
           return cached.value
+        }
         const value = freeze({ records, available, providers: available.map((record) => record.provider) }, true)
-        cached = { records, value }
+        cached = { records, connections: identity, value }
         return value
       }
     })

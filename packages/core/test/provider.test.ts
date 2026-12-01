@@ -78,6 +78,28 @@ describe("Provider", () => {
     })
   })
 
+  test("keeps the fast settings decoders equivalent to their schemas", () => {
+    expect(Provider.timeout(false)).toBe(false)
+    expect(Provider.timeout(30_000)).toBe(30_000)
+    expect(Provider.timeout(Infinity)).toBe(Infinity)
+    expect(Provider.timeout(0)).toBeUndefined()
+    expect(Provider.timeout(-1)).toBeUndefined()
+    expect(Provider.timeout(Number.NaN)).toBeUndefined()
+    expect(Provider.timeout("30000")).toBeUndefined()
+    for (const value of ["zstd", "gzip", "none"] as const) expect(Provider.encoding({ encoding: value })).toBe(value)
+    expect(Provider.encoding({ encoding: new String("gzip") })).toBeUndefined()
+    expect(Provider.encoding({ encoding: "br" })).toBeUndefined()
+    expect(Provider.tls({ tls: { cert: "c", key: "k" } })).toEqual({ cert: "c", key: "k" })
+    expect(Provider.tls({ tls: { cert: "c", key: "k", passphrase: "p", extra: 1 } })).toEqual({
+      cert: "c",
+      key: "k",
+      passphrase: "p",
+    })
+    expect(Provider.tls({ tls: { cert: "", key: "k" } })).toBeUndefined()
+    expect(Provider.tls({ tls: { cert: "c", key: "k", passphrase: 1 } })).toBeUndefined()
+    expect(Provider.tls({ tls: { cert: new String("c"), key: "k" } })).toBeUndefined()
+  })
+
   test("inherits shared and loose settings without provider-only policies", () => {
     expect(
       Provider.modelSettings({

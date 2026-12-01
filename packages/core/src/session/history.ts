@@ -196,7 +196,8 @@ export const decodeMessageRowsWithRefs = Effect.fnUntraced(function* (
   )
 })
 
-type DecodedRow = { readonly key: string; readonly message: SessionMessage.Info }
+type DecodedEntry = { readonly seq: number; readonly message: SessionMessage.Info }
+type DecodedRow = { readonly key: string; readonly entry: DecodedEntry }
 
 /**
  * Decoded rows per Session, keyed by message ID and validated by the row's serialized type and data.
@@ -244,22 +245,20 @@ const messageEntries = Effect.fnUntraced(function* (
   const hydrated = yield* SessionBlob.hydrate(db, yield* withParts(db, rows))
   const previous = decodedRows.get(sessionID)
   const next = new Map<string, DecodedRow>()
-  const decoded = yield* Effect.forEach(
-    hydrated,
-    (row) =>
-      Effect.gen(function* () {
-        const key = JSON.stringify([row.type, row.data])
-        const hit = previous?.get(row.id)
-        if (hit?.key === key) {
-          next.set(row.id, hit)
-          return { seq: row.seq, message: hit.message }
-        }
-        const message = yield* decodeMessageRow(row)
-        next.set(row.id, { key, message })
-        return { seq: row.seq, message }
-      }),
-    { concurrency: 1 },
-  )
+  // Cache hits dominate a long session's reads; fold them in a plain loop so each hit does not allocate an Effect.
+  const decoded: Array<DecodedEntry> = []
+  for (const row of hydrated) {
+    const key = JSON.stringify([row.type, row.data])
+    const hit = previous?.get(row.id)
+    if (hit?.key === key) {
+      next.set(row.id, hit)
+      decoded.push(hit.entry)
+      continue
+    }
+    const entry = { seq: row.seq, message: yield* decodeMessageRow(row) }
+    next.set(row.id, { key, entry })
+    decoded.push(entry)
+  }
   rememberDecodedRows(sessionID, next)
   // A window that cannot replay leaves nothing to start from, so read from the compaction before it.
   const start = decoded[0]

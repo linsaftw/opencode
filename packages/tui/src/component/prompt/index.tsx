@@ -1335,14 +1335,18 @@ export function Prompt(props: PromptProps) {
     }
 
     const target = sessionID
-    // A service handoff can close the socket in flight; the same switch is safe to retry once.
+    // A service handoff can close the socket in flight; setting the same agent
+    // or model again is a no-op, so the switch is safe to repeat once.
     const retryTransport = async <T,>(run: () => Promise<T>) => {
       try {
         return await run()
       } catch (error) {
         if (!/ECONNRESET|ECONNREFUSED|EPIPE|socket connection was closed|fetch failed|Transport:/i.test(errorMessage(error)))
           throw error
-        await new Promise((resolve) => setTimeout(resolve, 250))
+        // The stream can still look connected after a request's socket dies.
+        // Force it to resolve the live endpoint before repeating the switch,
+        // and give up after one retry rather than duplicating the request.
+        await client.connection.internal.reconnect("Request failed on a closed socket", 3_000)
         return await run()
       }
     }

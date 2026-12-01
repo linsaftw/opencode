@@ -56,6 +56,7 @@ export function createClientConnection(initialApi: OpenCodeClient, options: Clie
   let generation = 0
   let lastActivity = 0
   let forced = false
+  let connectedGeneration = 0
 
   function record(status: ClientConnectionEvent["data"]["status"], attempt: number, error?: string) {
     history.push({ type: "client.connection", created: Date.now(), data: { status, attempt, error } })
@@ -113,6 +114,7 @@ export function createClientConnection(initialApi: OpenCodeClient, options: Clie
       options.log?.info?.("event stream connected")
       publish(first.value)
       setConnection({ status: "connected", attempt: 0, error: undefined })
+      connectedGeneration += 1
 
       while (!signal.aborted) {
         const event = await iterator.next()
@@ -153,6 +155,10 @@ export function createClientConnection(initialApi: OpenCodeClient, options: Clie
       const cancel = () => controller.abort(abort.signal.reason)
       abort.signal.addEventListener("abort", cancel)
       const result = await connect(controller.signal, attempt)
+      // Consume the resync request for this attempt only; a later failure must
+      // still back off instead of inheriting an immediate retry.
+      const reconnectRequested = forced
+      forced = false
       abort.signal.removeEventListener("abort", cancel)
       if (abort.signal.aborted || !started || generation !== active) return
       if (result.connectedAt !== undefined && Date.now() - result.connectedAt >= reconnectDelay) attempt = 0
@@ -174,10 +180,7 @@ export function createClientConnection(initialApi: OpenCodeClient, options: Clie
         }
       }
       // A deliberate resync already knows the old socket is gone; reconnect without backing off.
-      if (forced) {
-        forced = false
-        continue
-      }
+      if (reconnectRequested) continue
       await wait(reconnectDelay, controller.signal)
     }
   }
@@ -214,6 +217,28 @@ export function createClientConnection(initialApi: OpenCodeClient, options: Clie
     options.log?.info?.("event stream resync", { reason, idle: Date.now() - lastActivity })
     forced = true
     current?.abort(new Error(reason))
+  }
+
+  function waitForConnected(timeout: number) {
+    const before = connectedGeneration
+    return new Promise<boolean>((resolve) => {
+      const deadline = Date.now() + timeout
+      const check = () => {
+        if (abort.signal.aborted) return resolve(false)
+        if (connectedGeneration !== before) return resolve(true)
+        if (Date.now() >= deadline) return resolve(false)
+        setTimeout(check, 25)
+      }
+      setTimeout(check, 25)
+    })
+  }
+
+  // A failed request can outlive the socket it used while the event stream still
+  // looks healthy. Drop that stream first so the reconnect loop resolves the
+  // current server endpoint, then let callers retry against the refreshed api.
+  function reconnect(reason: string, timeout: number) {
+    resync(reason)
+    return waitForConnected(timeout)
   }
 
   if (options.pageLifecycle) {
@@ -254,6 +279,7 @@ export function createClientConnection(initialApi: OpenCodeClient, options: Clie
     internal: {
       history: () => history.slice(),
       resync,
+      reconnect,
     },
   }
 }

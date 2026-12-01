@@ -1237,7 +1237,10 @@ export const layer = (options?: Options) =>
           for (const [name, server] of servers) {
             entries.set(name, makeEntry(name, server, started))
           }
-          yield* Effect.forEach(entries, ([name, entry]) => register(name, entry), { discard: true })
+          yield* Effect.forEach(entries, ([name, entry]) => register(name, entry), {
+            concurrency: "unbounded",
+            discard: true,
+          })
           // Saved tools are available before any connection starts, so the first step need not wait for them.
           yield* Effect.forEach(entries, ([name, entry]) => load(name, entry), {
             concurrency: "unbounded",

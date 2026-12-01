@@ -179,3 +179,59 @@ test("a reconnect does not ask the volatile event stream to replay", async () =>
     ctx.dispose()
   }
 })
+
+test("a forced reconnect resolves the replaced server before returning", async () => {
+  const previous = server()
+  const replacement = server()
+  const events: OpenCodeEvent[] = []
+  let resolved = 0
+  const ctx = createRoot((dispose) => ({
+    events,
+    dispose,
+    connection: createClientConnection(previous.api, {
+      idleTimeout: 10_000,
+      flushInterval: 0,
+      onEvent: (event) => events.push(event),
+      reconnect: async () => {
+        resolved += 1
+        return replacement.api
+      },
+    }),
+  }))
+  try {
+    await until(() => previous.streams.length === 1)
+    previous.streams[0].write(`data: ${JSON.stringify(connected)}\n\n`)
+    await until(() => ctx.connection.status() === "connected")
+    const replacementReady = (async () => {
+      await until(() => replacement.streams.length === 1)
+      replacement.streams[0].write(`data: ${JSON.stringify(connected)}\n\n`)
+    })()
+    const reconnected = ctx.connection.internal.reconnect("Request failed on a closed socket", 2_000)
+    await until(() => previous.streams[0].aborted)
+    expect(await reconnected).toBe(true)
+    await replacementReady
+    expect(resolved).toBe(1)
+    expect(previous.streams[0].aborted).toBe(true)
+    expect(ctx.connection.status()).toBe("connected")
+    replacement.streams[0].write(`data: ${JSON.stringify({ ...connected, id: "evt_replacement" })}\n\n`)
+    await until(() => ctx.events.length === 2)
+  } finally {
+    ctx.dispose()
+  }
+})
+
+test("a forced reconnect gives up when the replacement never answers", async () => {
+  const fake = server()
+  const ctx = setup(fake, 10_000)
+  try {
+    await until(() => fake.streams.length === 1)
+    fake.streams[0].write(`data: ${JSON.stringify(connected)}\n\n`)
+    await until(() => ctx.connection.status() === "connected")
+    const started = Date.now()
+    expect(await ctx.connection.internal.reconnect("Request failed on a closed socket", 100)).toBe(false)
+    expect(Date.now() - started).toBeLessThan(1_000)
+    expect(fake.streams).toHaveLength(2)
+  } finally {
+    ctx.dispose()
+  }
+})
