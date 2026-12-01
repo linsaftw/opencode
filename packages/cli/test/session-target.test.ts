@@ -54,6 +54,36 @@ describe("session target resolver", () => {
     expect(target).toMatchObject({ session: { id: "ses_chosen" }, resume: false })
   })
 
+  test("resumes a previous Session only in the requested location", async () => {
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    const previous = session("ses_previous", "/project")
+    spyOn(client.session, "get").mockResolvedValue(previous)
+    spyOn(client.location, "get").mockResolvedValue(location("/project"))
+
+    const target = await resolveSessionTarget({
+      client,
+      location: { directory: "/project" },
+      previousSession: previous.id,
+      prepare,
+    })
+    expect(target).toMatchObject({ session: { id: "ses_previous" }, resume: true })
+  })
+
+  test("creates a fresh Session when the previous Session moved location", async () => {
+    const client = OpenCode.make({ baseUrl: "https://opencode.test" })
+    spyOn(client.session, "get").mockResolvedValue(session("ses_previous", "/other"))
+    spyOn(client.location, "get").mockResolvedValue(location("/project"))
+    spyOn(client.session, "create").mockResolvedValue(session("ses_fresh", "/project"))
+
+    const target = await resolveSessionTarget({
+      client,
+      location: { directory: "/project" },
+      previousSession: "ses_previous",
+      prepare,
+    })
+    expect(target).toMatchObject({ session: { id: "ses_fresh" }, resume: false })
+  })
+
   test("does not create a missing explicit Session to fork", async () => {
     const client = OpenCode.make({ baseUrl: "https://opencode.test" })
     spyOn(client.session, "get").mockRejectedValue({ _tag: "SessionNotFoundError" })

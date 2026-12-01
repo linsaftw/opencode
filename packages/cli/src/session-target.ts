@@ -35,6 +35,8 @@ export async function resolveSessionTarget(input: {
   location?: { directory?: string; workspace?: string }
   continue?: boolean
   session?: string
+  // A session remembered by the client, used only when no explicit target was requested.
+  previousSession?: string
   fork?: boolean
   model?: ModelRef
   agent?: string
@@ -100,6 +102,7 @@ async function selectSession(input: {
   location?: { directory?: string }
   continue?: boolean
   session?: string
+  previousSession?: string
   fork?: boolean
   signal?: AbortSignal
 }) {
@@ -118,7 +121,19 @@ async function selectSession(input: {
             })
         : explicit,
     }
-  if (!input.continue) return { session: undefined }
+  if (!input.continue) {
+    const previous = input.previousSession
+      ? await findSession(input.client, input.previousSession, input.signal)
+      : undefined
+    if (
+      previous &&
+      previous.parentID === undefined &&
+      previous.time.archived === undefined &&
+      (!input.location?.directory || previous.location.directory === input.location.directory)
+    )
+      return { session: previous }
+    return { session: undefined }
+  }
 
   const location = await resolveLocation(input.client, input.location, input.signal)
   const selected = await latestSession(input.client, location, undefined, input.signal)

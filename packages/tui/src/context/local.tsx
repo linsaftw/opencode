@@ -619,6 +619,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
       const [sessionStore, setSessionStore] = createStore<{
         ready: boolean
         pinned: string[]
+        last?: string
       }>({
         ready: false,
         pinned: [],
@@ -637,6 +638,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         state.pending = false
         void writeJsonAtomic(filePath, {
           pinned: sessionStore.pinned,
+          last: sessionStore.last,
         })
       }
 
@@ -649,6 +651,8 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
               "pinned",
               pinned.filter((item): item is string => typeof item === "string"),
             )
+          const last = (x as Record<string, unknown>).last
+          if (typeof last === "string") setSessionStore("last", last)
         })
         .catch(() => {})
         .finally(() => {
@@ -674,6 +678,7 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
               sessionStore.pinned.filter((x) => x !== sessionID),
             )
           }
+          if (sessionStore.last === sessionID) setSessionStore("last", undefined)
           save()
         })
       }
@@ -688,6 +693,19 @@ export const { use: useLocal, provider: LocalProvider } = createSimpleContext({
         },
         pinned() {
           return sessionStore.pinned
+        },
+        last() {
+          return sessionStore.last
+        },
+        setLast(sessionID: string) {
+          if (sessionStore.last === sessionID) return
+          setSessionStore("last", sessionID)
+          save()
+        },
+        clearLast() {
+          if (sessionStore.last === undefined) return
+          setSessionStore("last", undefined)
+          save()
         },
         slots,
         isPinned(sessionID: string) {

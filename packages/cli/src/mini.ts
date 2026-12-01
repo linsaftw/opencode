@@ -2,6 +2,7 @@ import { Service, type Endpoint } from "@opencode/client/effect/service"
 import { ClientError, OpenCode, type OpenCodeClient } from "@opencode/client/promise"
 import type { MiniFrontendInput } from "@opencode/tui/mini"
 import { noTimeoutFetch } from "@opencode/util/no-timeout-fetch"
+import { readSessionState, writeLastSession } from "@opencode/tui/session-state"
 import { setTimeout } from "node:timers/promises"
 import { readStdin } from "./util/io"
 import { createMiniHost, INTERACTIVE_INPUT_ERROR, usingInteractiveStdin } from "./mini-host"
@@ -38,6 +39,12 @@ export async function runMini(input: MiniCommandInput) {
       const initialInput = mergeInput(process.stdin.isTTY ? undefined : await readStdin(), input.prompt)
       const frontendTask = import("@opencode/tui/mini")
       const directory = process.cwd()
+      // A plain launch resumes the session this state last showed. Explicit targets and a prompt
+      // already decide which session to open.
+      const previousSession =
+        input.session || input.continue || input.fork || initialInput
+          ? undefined
+          : (await readSessionState(input.paths.state)).last
       const connection = createMiniConnection(input.server)
       const sdk = connection.sdk
       const environment = input.server.reconnect ? Env.session() : undefined
@@ -55,6 +62,7 @@ export async function runMini(input: MiniCommandInput) {
               location: { directory },
               continue: input.continue,
               session: input.session,
+              previousSession,
               fork: input.fork,
               model: requested,
               agent: input.agent,
@@ -68,6 +76,12 @@ export async function runMini(input: MiniCommandInput) {
             }),
         })
         const target = resolved.value
+        if (
+          target.session.parentID === undefined &&
+          target.session.time.archived === undefined &&
+          target.location.directory === directory
+        )
+          void writeLastSession(input.paths.state, target.session.id)
         return {
           sdk: resolved.sdk,
           sessionID: target.session.id,

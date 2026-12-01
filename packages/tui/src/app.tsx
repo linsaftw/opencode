@@ -4,7 +4,7 @@ import { render, useRenderer, useTerminalDimensions } from "@opentui/solid"
 import "./component/spinner-renderable"
 import { Effect, Latch } from "effect"
 import { Service, type Endpoint } from "@opencode/client/effect/service"
-import { OpenCode, type SessionInfo } from "@opencode/client"
+import { isSessionNotFoundError, OpenCode, type SessionInfo } from "@opencode/client"
 import { Global } from "@opencode/util/global"
 import { noTimeoutFetch } from "@opencode/util/no-timeout-fetch"
 import { ClipboardProvider, useClipboard } from "./context/clipboard"
@@ -743,6 +743,55 @@ function App() {
       .fork({ sessionID: args.sessionID })
       .then((result) => route.navigate({ type: "session", sessionID: result.id, prompt: startupPrompt }))
       .catch(toast.error)
+  })
+
+  // Resume the session this TUI last showed, but only on a plain launch: any explicit session flag,
+  // startup prompt, story, drive or plugin route already decides where the client starts.
+  let restoredLast = false
+  createEffect(() => {
+    if (restoredLast) return
+    if (!local.session.ready) return
+    if (client.connection.status() !== "connected") return
+    if (route.data.type !== "home") return
+    if (startup.initialRoute !== undefined) return
+    if (process.env.OPENCODE_DRIVE) return
+    if (args.sessionID || args.continue || args.fork || args.newSessionID || args.prompt) return
+    const last = local.session.last()
+    if (!last) {
+      restoredLast = true
+      return
+    }
+    restoredLast = true
+    const target = data.location.default()
+    void data.session
+      .sync(last)
+      .then(() => {
+        const session = data.session.get(last)
+        if (
+          !session ||
+          session.parentID !== undefined ||
+          session.time.archived !== undefined ||
+          session.location.directory !== target.directory
+        ) {
+          local.session.clearLast()
+          return
+        }
+        if (route.data.type === "home") route.navigate({ type: "session", sessionID: last })
+      })
+      // A transport failure leaves the id for the next launch; only a confirmed missing session is stale.
+      .catch((error) => {
+        if (isSessionNotFoundError(error) || data.session.missing(last)) local.session.clearLast()
+      })
+  })
+
+  // Keep the resume point in step with the session actually on screen. Repeated route or data updates
+  // pass the same ID, which the store ignores.
+  createEffect(() => {
+    if (!local.session.ready) return
+    if (route.data.type !== "session" || route.data.sessionID === "dummy") return
+    const session = data.session.get(route.data.sessionID)
+    if (!session || session.parentID !== undefined || session.time.archived !== undefined) return
+    local.session.setLast(route.data.sessionID)
   })
 
   // Opens the release highlights once after an update, but only into an idle home screen during startup.
