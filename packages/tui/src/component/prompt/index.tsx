@@ -1361,6 +1361,18 @@ export function Prompt(props: PromptProps) {
     }
     const commitModel = () => {
       const model = { providerID: selection.providerID, id: selection.modelID, variant }
+      // Sending another prompt to a session that already uses this selection must
+      // not wait on a redundant switch: a socket closing mid-request would fail
+      // the send for no reason. An agent switch or a staged revert can move the
+      // model, so only skip when the loaded session agrees on both.
+      if (
+        session?.agent === agent.id &&
+        !session.revert &&
+        session.model?.providerID === model.providerID &&
+        session.model.id === model.id &&
+        (session.model.variant ?? "") === (variant ?? "")
+      )
+        return Promise.resolve()
       const cancelCommit = local.model.trackSessionCommit(target, model, agent.id)
       return retryTransport(() => client.api.session.switchModel({ sessionID: target, model })).catch((error) => {
         cancelCommit()
