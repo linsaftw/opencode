@@ -183,6 +183,9 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
   }) {
     const existing = yield* reconcile({ ...request, type: request.item.type, delivery: request.item.delivery })
     if (existing !== undefined) return existing
+    // Admission must stay synchronous. The SQLite event sequence allocated under the writer lock is
+    // the only total order shared with later durable events across processes; a side journal or buffer
+    // could not be replayed before a causally dependent event and would lose the prompt on a crash.
     const admitted = yield* bus
       .publish(SessionEvent.InboxEnqueued, {
         inboxID: request.id,
