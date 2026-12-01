@@ -198,6 +198,16 @@ export interface Interface {
    * events still go through `publish` directly.
    */
   readonly buffer: SessionWriteBuffer.Interface
+  /**
+   * Publishes a durable Session event through the write buffer so its SQLite commit no
+   * longer blocks the caller. Non-session and ephemeral definitions publish directly.
+   * Falls back to a synchronous publish under buffer pressure, keeping the same id.
+   */
+  readonly publishDeferred: <D extends Event.Definition, E = never>(
+    definition: D,
+    data: Event.Data<D>,
+    options?: PublishOptions<E>,
+  ) => Effect.Effect<Event.Payload<D>, E>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Bus") {}
@@ -513,6 +523,10 @@ export function configured(options?: Options) {
               )
             if (definition.durable) {
               const aggregateID = yield* requireAggregateID(event.type, definition.durable.aggregate, event.data)
+              // A synchronous durable event must not overtake buffered events for the same
+              // aggregate; flush them first so sequence order matches publication order.
+              if (typeof (event.data as { sessionID?: unknown }).sessionID === "string")
+                yield* buffer.barrier(aggregateID)
               return yield* durableLocks.withLock(aggregateID)(
                 Effect.gen(function* () {
                   const committed = yield* commitDurableEvent(definition, event as Event.Payload, undefined, commit)
@@ -748,6 +762,29 @@ export function configured(options?: Options) {
           })
         }
 
+        function publishDeferred<D extends Event.Definition, E = never>(
+          definition: D,
+          data: Event.Data<D>,
+          options?: PublishOptions<E>,
+        ) {
+          if (!definition.durable) return publish(definition, data, options)
+          return Effect.gen(function* () {
+            const event = (yield* makePayload(definition, data, options)) as Event.Payload<D>
+            const aggregateID = yield* requireAggregateID(event.type, definition.durable.aggregate, event.data)
+            // Only Session aggregates have a buffer entry point; other durables stay direct.
+            if (!event.data || typeof (event.data as { sessionID?: unknown }).sessionID !== "string")
+              return yield* publishEvent(definition, event, options?.commit)
+            return yield* buffer.append(aggregateID, definition, event.data as Event.Data<D>, {
+              id: event.id,
+              created: event.created,
+              ...(event.location ? { location: event.location } : {}),
+              ...(event.metadata ? { metadata: event.metadata } : {}),
+              ...(options?.commit ? { commit: options.commit } : {}),
+              fallback: () => publishEvent(definition, event, options?.commit).pipe(Effect.orDie),
+            })
+          }) as Effect.Effect<Event.Payload<D>, E>
+        }
+
         function publishAll<const I extends readonly [AnyPublishInput, ...AnyPublishInput[]]>(events: I) {
           return Effect.gen(function* () {
             const payloads = yield* Effect.forEach(events, ([definition, data, options]) =>
@@ -876,6 +913,8 @@ export function configured(options?: Options) {
               return yield* Effect.die(
                 new InvalidDurableEventError({ type: event.type, message: `Unknown durable event type ${event.type}` }),
               )
+            // Replaying a recorded sequence must not race buffered appends for the aggregate.
+            yield* buffer.barrier(event.aggregateID)
             yield* durableLocks.withLock(event.aggregateID)(
               Effect.gen(function* () {
                 const payload = {
@@ -899,17 +938,19 @@ export function configured(options?: Options) {
         }
 
         function remove(aggregateID: string) {
-          return db
-            .transaction(() =>
+          return Effect.gen(function* () {
+            // Wait for any in-flight batch for this aggregate before deleting its rows, so a
+            // buffered event cannot land after the delete and resurrect the aggregate.
+            yield* buffer.barrier(aggregateID)
+            yield* db.transaction(() =>
               Effect.gen(function* () {
                 yield* db.delete(EventSequenceTable).where(eq(EventSequenceTable.aggregate_id, aggregateID)).run()
                 yield* db.delete(EventTable).where(eq(EventTable.aggregate_id, aggregateID)).run()
               }),
             )
-            .pipe(
-              Effect.tap(() => Effect.sync(() => sessions.delete(aggregateID as SessionID))),
-              Effect.orDie,
-            )
+            yield* buffer.discard(aggregateID)
+            yield* Effect.sync(() => sessions.delete(aggregateID as SessionID))
+          }).pipe(Effect.orDie)
         }
 
         function claim(aggregateID: string, ownerID: string) {
@@ -1111,6 +1152,7 @@ export function configured(options?: Options) {
         return Service.of({
           publish,
           publishAll,
+          publishDeferred,
           subscribe,
           log,
           listen,

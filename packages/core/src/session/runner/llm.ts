@@ -100,14 +100,18 @@ const layer = Layer.effect(
                   if (next._tag !== "Control") return next
                   const item = next.item
                   if (item.type === "compaction")
-                    yield* bus.publishAll([
-                      [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }],
-                      [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: item.id }],
-                    ])
+                    yield* Effect.gen(function* () {
+                      yield* bus.buffer.barrier(sessionID)
+                      yield* bus.publishAll([
+                        [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }],
+                        [SessionEvent.Compaction.Started, { sessionID, reason: "manual", inputID: item.id }],
+                      ])
+                    })
                   if (item.type === "move")
                     yield* restore(
                       Effect.gen(function* () {
                         yield* modelTransport.close(sessionID)
+                        yield* bus.buffer.barrier(sessionID)
                         yield* bus.publishAll([
                           [SessionEvent.InboxDelivered, { sessionID, inboxID: item.id }],
                           [SessionEvent.Moved, { sessionID, ...item.payload }],
@@ -383,6 +387,7 @@ const layer = Layer.effect(
                 },
               })
             if (outcome.needsContinuation) return true
+            yield* bus.buffer.barrier(sessionID)
             yield* bus.publish(SessionEvent.Synthetic, { sessionID, text: CONTINUE_AFTER_OUTPUT_LIMIT })
             assistantMessageID = SessionMessage.ID.create()
           }),

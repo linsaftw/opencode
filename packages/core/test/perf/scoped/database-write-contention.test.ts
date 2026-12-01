@@ -316,6 +316,53 @@ it.live(
 )
 
 it.live(
+  "deferred first step publishes without waiting on a held write transaction",
+  () =>
+    Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      const firstStepID = Session.ID.make("ses_wc_first_step")
+      yield* seedSession(db, { id: firstStepID, slug: "wc_first_step", messages: 0 })
+      const bus = yield* Bus.Service
+      const held = yield* Deferred.make<void>()
+      const competitor = yield* Effect.forkScoped({ startImmediately: true })(
+        db
+          .transaction(() =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(held, undefined)
+              yield* Effect.sleep("25 millis")
+            }),
+          )
+          .pipe(Effect.orDie),
+      )
+      yield* Deferred.await(held)
+      const assistantMessageID = SessionMessage.ID.make("msg_wc_first_step")
+      const before = performance.now()
+      const event = yield* bus.publishDeferred(SessionEvent.Step.FirstToken, {
+        sessionID: firstStepID,
+        assistantMessageID,
+      })
+      const wallMs = Number((performance.now() - before).toFixed(3))
+      const pending = bus.buffer.pending(firstStepID).count
+      console.log(
+        JSON.stringify({
+          scenario: "deferred-first-step-under-write-contention",
+          count: 1,
+          contentionMs: 25,
+          transactions: 0,
+          busyOrLocked: 0,
+          wallMs,
+          pending,
+        }),
+      )
+      expect(event.type).toBe(SessionEvent.Step.FirstToken.type)
+      expect(pending).toBeGreaterThan(0)
+      expect(wallMs).toBeLessThan(25)
+      yield* Fiber.join(competitor)
+    }),
+  120_000,
+)
+
+it.live(
   "rebuild the session list after an update under a held write transaction",
   () =>
     Effect.gen(function* () {

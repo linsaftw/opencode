@@ -1,6 +1,7 @@
 import { and, asc, desc, eq, getTableColumns, gte, inArray, lt, or, sql } from "drizzle-orm"
 import { Message } from "@opencode/ai/effect"
 import { Effect, Option, Schema } from "effect"
+import { produce } from "immer"
 import type { Event } from "@opencode/schema/event"
 import type { Model } from "@opencode/schema/model"
 import { SessionEvent } from "@opencode/schema/session-event"
@@ -9,6 +10,7 @@ import { Database } from "../database/database.js"
 import { DatabaseBatch } from "../database/batch.js"
 import { MessageDecodeError } from "./error.js"
 import { SessionMessage } from "./message.js"
+import { type Adapter, update } from "./message-updater.js"
 import type { SessionSchema } from "./schema.js"
 import { Instructions } from "../instructions/index.js"
 import { InstructionState } from "./instruction-state.js"
@@ -377,6 +379,112 @@ const appendToLastPart = (
     if (part.type === "text" && type === "text") return { ...part, text: part.text + text }
     if (part.type === "reasoning" && type === "reasoning") return { ...part, text: part.text + text }
     return part
+  })
+}
+
+/** Durable assistant events that the projector folds into message rows. */
+const bufferedMessageEvents = new Set<string>([
+  SessionEvent.Step.Started.type,
+  SessionEvent.Step.FirstToken.type,
+  SessionEvent.Step.Streamed.type,
+  SessionEvent.Step.Ended.type,
+  SessionEvent.Step.Failed.type,
+  SessionEvent.Text.Started.type,
+  SessionEvent.Text.Ended.type,
+  SessionEvent.Reasoning.Started.type,
+  SessionEvent.Reasoning.Ended.type,
+  SessionEvent.Tool.Input.Started.type,
+  SessionEvent.Tool.Input.Ended.type,
+  SessionEvent.Tool.Called.type,
+  SessionEvent.Tool.Success.type,
+  SessionEvent.Tool.Failed.type,
+])
+
+/** Writes buffered events onto an in-memory message set using the projector's own fold rules. */
+const overlayAdapter = (byID: Map<SessionMessage.ID, SessionMessage.Info>): Adapter => {
+  const assistant = (id: SessionMessage.ID) => {
+    const message = byID.get(id)
+    return message?.type === "assistant" ? message : undefined
+  }
+  return {
+    getAgent: () => Effect.succeed(undefined),
+    getModel: () => Effect.succeed(undefined),
+    getLocation: () => Effect.succeed(undefined),
+    getCurrentAssistant: () =>
+      Effect.sync(() => {
+        for (const message of Array.from(byID.values()).reverse())
+          if (message.type === "assistant" && message.time.completed === undefined) return message
+        return undefined
+      }),
+    getAssistant: (id) => Effect.sync(() => assistant(id)),
+    getShell: () => Effect.succeed(undefined),
+    getCompaction: () => Effect.succeed(undefined),
+    updateAssistant: (message) =>
+      Effect.sync(() => {
+        byID.set(message.id, message)
+      }),
+    appendAssistantPart: (id, part) =>
+      Effect.sync(() => {
+        const message = assistant(id)
+        if (message) byID.set(id, { ...message, content: [...message.content, part] })
+      }),
+    updateAssistantPart: (id, match, recipe) =>
+      Effect.sync(() => {
+        const message = assistant(id)
+        if (!message) return
+        const index = message.content.findLastIndex(
+          (part) =>
+            part.type === match.type && (match.callID === undefined || (part.type === "tool" && part.id === match.callID)),
+        )
+        if (index < 0) return
+        byID.set(id, {
+          ...message,
+          content: message.content.map((part, cursor) =>
+            cursor === index ? produce(part, recipe as unknown as (draft: typeof part) => void) : part,
+          ),
+        })
+      }),
+    replaceAssistantParts: (id, parts) =>
+      Effect.sync(() => {
+        const message = assistant(id)
+        if (message) byID.set(id, { ...message, content: [...parts] })
+      }),
+    updateShell: () => Effect.void,
+    updateCompaction: () => Effect.void,
+    appendMessage: (message) =>
+      Effect.sync(() => {
+        byID.set(message.id, message)
+      }),
+  }
+}
+
+/**
+ * Read-your-writes overlay for durable message events still sitting in the write buffer.
+ * Replays them in append order through the same fold rules as the projector, followed by
+ * ephemeral deltas, so history/store reads see a step before its batch reaches SQLite.
+ * Projectors never read this overlay; it only decorates decoded rows.
+ */
+export const overlayBuffered = (
+  messages: ReadonlyArray<SessionMessage.Info>,
+  buffered: ReadonlyArray<Event.Payload>,
+): Effect.Effect<ReadonlyArray<SessionMessage.Info>> => {
+  if (buffered.length === 0) return Effect.succeed(messages)
+  return Effect.gen(function* () {
+    const byID = new Map<SessionMessage.ID, SessionMessage.Info>(messages.map((message) => [message.id, message]))
+    const adapter = overlayAdapter(byID)
+    for (const event of buffered) {
+      if (event.type === SessionEvent.Text.Delta.type || event.type === SessionEvent.Reasoning.Delta.type) {
+        const data = event.data as { assistantMessageID: SessionMessage.ID; delta: string }
+        const message = byID.get(data.assistantMessageID)
+        if (message?.type !== "assistant") continue
+        const type = event.type === SessionEvent.Text.Delta.type ? "text" : "reasoning"
+        byID.set(message.id, { ...message, content: appendToLastPart(message.content, type, data.delta) })
+        continue
+      }
+      if (!bufferedMessageEvents.has(event.type)) continue
+      yield* update(adapter, event as SessionEvent.DurableEvent)
+    }
+    return Array.from(byID.values())
   })
 }
 

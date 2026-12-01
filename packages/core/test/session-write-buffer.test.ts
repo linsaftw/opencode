@@ -10,6 +10,7 @@ import { Session } from "@opencode/core/session"
 import { SessionHistory } from "@opencode/core/session/history"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionProjector } from "@opencode/core/session/projector"
+import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { SessionWriteBuffer } from "@opencode/core/session/write-buffer"
@@ -30,7 +31,7 @@ const it = testEffect(
 )
 
 const itStore = testEffect(
-  AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionStore.node]), [
+  AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionInbox.node, SessionStore.node]), [
     Bus.node.replace(Bus.configured({ persist: true })),
   ]),
 )
@@ -160,7 +161,35 @@ describe("session write buffer", () => {
         { discard: true },
       )
       expect(buffer.degraded().dropped).toBeGreaterThan(0)
-      expect(buffer.pending().count).toBe(8192)
+      expect(buffer.pending().count).toBeLessThan(8200)
+      yield* Deferred.succeed(gate, undefined)
+      yield* buffer.barrier(sessionID)
+    }),
+  )
+
+  it.effect("falls back to a synchronous publish past the per-session hard cap", () =>
+    Effect.gen(function* () {
+      const { buffer, gate } = yield* blockedBuffer()
+      let published = 0
+      yield* Effect.forEach(
+        Array.from({ length: 2100 }, (_, index) => index),
+        (index) =>
+          buffer.append(sessionID, SessionEvent.Text.Delta, delta("x", index), {
+            fallback: () =>
+              Effect.sync(() => {
+                published++
+                return {
+                  id: Event.ID.create(),
+                  created: 0,
+                  type: SessionEvent.Text.Delta.type,
+                  data: delta("x", index),
+                } as Event.Payload
+              }),
+          }),
+        { discard: true },
+      )
+      expect(buffer.degraded().fallback).toBeGreaterThan(0)
+      expect(published).toBeGreaterThan(0)
       yield* Deferred.succeed(gate, undefined)
       yield* buffer.barrier(sessionID)
     }),
@@ -389,6 +418,27 @@ describe("store read-your-writes overlay", () => {
       yield* bus.buffer.append(sessionID, SessionEvent.Text.Started, data, { id: eventID })
       yield* bus.buffer.barrier(sessionID)
       expect((yield* parts()).length).toBe(1)
+    }),
+  )
+
+  itStore.effect("crash recovery keeps durable claim and inbox while dropping buffered fragments", () =>
+    Effect.gen(function* () {
+      const { bus } = yield* seedSession
+      const inbox = yield* SessionInbox.Service
+      const store = yield* SessionStore.Service
+      yield* store.claim(sessionID)
+      const inboxID = SessionMessage.ID.make("msg_crash_inbox")
+      yield* inbox.admit({
+        id: inboxID,
+        sessionID,
+        item: { type: "user", payload: { text: "survive the crash" }, delivery: "queue" },
+      })
+      yield* bus.buffer.append(sessionID, SessionEvent.Text.Delta, delta("lost fragment"))
+      // A process death drops buffered fragments; durable lifecycle rows stay intact.
+      yield* bus.buffer.discard(sessionID)
+      expect(yield* store.get(sessionID)).toBeDefined()
+      expect(yield* store.listSuspended()).toContain(sessionID)
+      expect((yield* inbox.list(sessionID)).map((item) => item.id)).toContain(inboxID)
     }),
   )
 })

@@ -156,6 +156,8 @@ export const layer = Layer.effect(
             const outcome = terminal(exit, reason)
             if (outcome.type === "interrupted" && outcome.reason === "shutdown") {
               subagentReport.clear(sessionID)
+              // Buffered step/tool fragments must be durable before the terminal boundary.
+              yield* bus.buffer.barrier(sessionID)
               // Shutdown keeps the claim and the running Job row for restart continuity.
               yield* bus.publish(SessionEvent.Execution.Interrupted, { sessionID, reason: "shutdown" })
               return
@@ -163,6 +165,8 @@ export const layer = Layer.effect(
             // Claim the Job generation before cancelling it so the settlement commit owns its outbox row.
             const settlement = yield* subagentReport.prepare(sessionID, outcome)
             if (outcome.type === "interrupted") yield* jobs.cancel(sessionID)
+            // Never let a buffered Step.Ended/Step.Failed overtake the durable terminal release.
+            yield* bus.buffer.barrier(sessionID)
             yield* publishTerminal(bus, sessionID, outcome, settlement.commit)
             // Post-commit delivery is best effort: a retained outbox marker is recovered on the
             // next restart, and a delivery defect must not fail the settled hook.

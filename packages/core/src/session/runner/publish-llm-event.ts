@@ -7,6 +7,7 @@ import type { Snapshot } from "@opencode/schema/snapshot"
 import type { TokenUsage } from "@opencode/schema/token-usage"
 import { Effect, Fiber, Iterable } from "effect"
 import { isReadonlyArrayNonEmpty } from "effect/Array"
+import type { Event } from "@opencode/schema/event"
 import { Bus } from "../../bus.js"
 import { SessionEvent } from "../event.js"
 import { SessionMessage } from "../message.js"
@@ -107,9 +108,15 @@ const hostedContent = (result: ToolResultValue): NonEmptyContent => {
  * and consumers fold by id/ordinal rather than global position.
  */
 export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
+  readonly publishDeferred?: Bus.Interface["publishDeferred"]
   readonly buffer?: Bus.Interface["buffer"]
 }, input: Input) => {
   const buffer = bus.buffer
+  const send = <D extends Event.Definition, E = never>(
+    definition: D,
+    data: Event.Data<D>,
+    options?: Bus.PublishOptions<E>,
+  ) => bus.publish(definition, data, options)
   // Flushing buffered fragments before a durable boundary keeps the live order intact.
   const sync = () => (buffer ? buffer.barrier(input.sessionID) : Effect.void)
   const deltaBatchInterval = 100
@@ -142,7 +149,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
     // Check again after the await, so the check and the mark below never straddle a yield.
     if (stepStarted) return assistantMessageID
     stepStarted = true
-    yield* bus.publish(SessionEvent.Step.Started, {
+    yield* send(SessionEvent.Step.Started, {
       sessionID: input.sessionID,
       agent: input.agent,
       model: input.model,
@@ -155,7 +162,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
   const currentAssistantMessageID = () =>
     stepStarted ? Effect.succeed(assistantMessageID) : Effect.die(new Error("Tool event before assistant step start"))
   const streamed = Effect.fnUntraced(function* () {
-    yield* bus.publish(SessionEvent.Step.Streamed, {
+    yield* send(SessionEvent.Step.Streamed, {
       sessionID: input.sessionID,
       assistantMessageID: yield* startAssistant(),
     })
@@ -164,7 +171,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
   const firstToken = Effect.fnUntraced(function* () {
     if (firstTokenPublished) return
     firstTokenPublished = true
-    yield* bus.publish(SessionEvent.Step.FirstToken, {
+    yield* send(SessionEvent.Step.FirstToken, {
       sessionID: input.sessionID,
       assistantMessageID: yield* startAssistant(),
     })
@@ -264,7 +271,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
       name,
       (_id, value, ordinal, native) =>
         Effect.gen(function* () {
-          yield* bus.publish(events.Ended, {
+          yield* send(events.Ended, {
             sessionID: input.sessionID,
             assistantMessageID: yield* currentAssistantMessageID(),
             ordinal,
@@ -294,7 +301,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
       if (!tool) return yield* Effect.die(new Error(`Tool input end before start: ${id}`))
       // Keep a bounded excerpt for recovery errors; the full argument text is persisted below.
       tool.input = inputExcerpt(value)
-      yield* bus.publish(SessionEvent.Tool.Input.Ended, {
+      yield* send(SessionEvent.Tool.Input.Ended, {
         sessionID: input.sessionID,
         assistantMessageID,
         id,
@@ -333,7 +340,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
     tools.set(event.id, tool)
     yield* toolInput.start(event.id)
     yield* publishPendingDeltas()
-    yield* bus.publish(SessionEvent.Tool.Input.Started, {
+    yield* send(SessionEvent.Tool.Input.Started, {
       sessionID: input.sessionID,
       assistantMessageID,
       id: event.id,
@@ -388,7 +395,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
     tool.settled = true
     LiveToolMetadata.clear(assistantMessageID, id)
     yield* sync()
-    yield* bus.publish(SessionEvent.Tool.Failed, {
+    yield* send(SessionEvent.Tool.Failed, {
       sessionID: input.sessionID,
       assistantMessageID,
       id,
@@ -436,7 +443,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
     const assistantMessageID = yield* startAssistant()
     // A durable terminal step boundary must follow every buffered fragment it settles.
     yield* sync()
-    yield* bus.publish(SessionEvent.Step.Failed, {
+    yield* send(SessionEvent.Step.Failed, {
       sessionID: input.sessionID,
       assistantMessageID,
       error: stepFailure,
@@ -458,7 +465,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
         outputStarted = true
         const startedTextOrdinal = yield* text.start(event.id, native(event.providerMetadata))
         yield* publishPendingDeltas()
-        yield* bus.publish(SessionEvent.Text.Started, {
+        yield* send(SessionEvent.Text.Started, {
           sessionID: input.sessionID,
           assistantMessageID: yield* startAssistant(),
           ordinal: startedTextOrdinal,
@@ -474,7 +481,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
         outputStarted = true
         const startedReasoningOrdinal = yield* reasoning.start(event.id, native(event.providerMetadata))
         yield* publishPendingDeltas()
-        yield* bus.publish(SessionEvent.Reasoning.Started, {
+        yield* send(SessionEvent.Reasoning.Started, {
           sessionID: input.sessionID,
           assistantMessageID: yield* startAssistant(),
           ordinal: startedReasoningOrdinal,
@@ -516,7 +523,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
         if (tool.called) return yield* Effect.die(new Error(`Duplicate tool call: ${event.id}`))
         tool.called = true
         tool.providerExecuted = event.providerExecuted === true
-        yield* bus.publish(SessionEvent.Tool.Called, {
+        yield* send(SessionEvent.Tool.Called, {
           sessionID: input.sessionID,
           assistantMessageID,
           id: event.id,
@@ -542,7 +549,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
         LiveToolMetadata.clear(assistantMessageID, event.id)
         const executed = event.providerExecuted === true || tool.providerExecuted
         if (event.result.type === "error") {
-          yield* bus.publish(SessionEvent.Tool.Failed, {
+          yield* send(SessionEvent.Tool.Failed, {
             sessionID: input.sessionID,
             assistantMessageID,
             id: event.id,
@@ -553,7 +560,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
           })
           return
         }
-        yield* bus.publish(SessionEvent.Tool.Success, {
+        yield* send(SessionEvent.Tool.Success, {
           sessionID: input.sessionID,
           assistantMessageID,
           id: event.id,
@@ -593,7 +600,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
         key: `${SessionEvent.Tool.Progress.type}:${assistantMessageID}:${id}:${progressIndex++}`,
         ...(input.location ? { location: input.location } : {}),
       })
-    else yield* bus.publish(SessionEvent.Tool.Progress, data)
+    else yield* send(SessionEvent.Tool.Progress, data)
   })
 
   /** Publishes one canonical terminal event for a locally executed tool call. */
@@ -608,7 +615,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
     const content = result.content
     if (!isReadonlyArrayNonEmpty(content)) return yield* Effect.die(new Error(`Tool execution has no content: ${id}`))
     yield* sync()
-    yield* bus.publish(SessionEvent.Tool.Success, {
+    yield* send(SessionEvent.Tool.Success, {
       sessionID: input.sessionID,
       assistantMessageID,
       id,

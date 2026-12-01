@@ -27,14 +27,25 @@ const GLOBAL_BYTES = 8 * 1024 * 1024
 const HARD_GLOBAL_EVENTS = GLOBAL_EVENTS * 2
 const HARD_GLOBAL_BYTES = GLOBAL_BYTES * 2
 
+/** Hard per-Session ceiling. Past this a new append must publish synchronously or drop. */
+const SESSION_HARD_EVENTS = SESSION_EVENTS * 4
+const SESSION_HARD_BYTES = SESSION_BYTES * 4
+
 export interface AppendOptions {
   /** Stable identity (for example a fragment ordinal) so a retried flush can dedupe. */
   readonly key?: string
   readonly id?: Event.ID
+  readonly created?: number
   readonly location?: Location.Ref
   readonly metadata?: Record<string, unknown>
   /** Local operational projection committed atomically with a durable event. */
   readonly commit?: (seq: number) => Effect.Effect<void, unknown>
+  /**
+   * Synchronous fallback used when the buffer cannot accept the event (hard caps,
+   * or a Session whose barrier timed out). The caller must publish with the given id
+   * so a late flush dedupes instead of projecting twice.
+   */
+  readonly fallback?: (id: Event.ID) => Effect.Effect<Event.Payload>
 }
 
 /** One buffered event handed to the bus for a batched commit. */
@@ -58,6 +69,8 @@ export interface Degraded {
   readonly dropped: number
   /** Appends that crossed a soft limit and forced a flush. */
   readonly forced: number
+  /** Appends that fell back to a synchronous publish under pressure. */
+  readonly fallback: number
 }
 
 export interface Interface {
@@ -83,6 +96,8 @@ type SessionState = {
   bytes: number
   appended: number
   flushed: number
+  /** A barrier timed out or the Session hit a hard cap: new appends publish synchronously. */
+  forceSync: boolean
 }
 
 type FlushSlot = { readonly state: SessionState; readonly take: number }
@@ -119,12 +134,13 @@ export const make = (options: {
     let globalBytes = 0
     let dropped = 0
     let forced = 0
+    let fallbacked = 0
     let nextID = 0
 
     const state = (sessionID: string) => {
       const existing = sessions.get(sessionID)
       if (existing) return existing
-      const created: SessionState = { items: [], bytes: 0, appended: 0, flushed: 0 }
+      const created: SessionState = { items: [], bytes: 0, appended: 0, flushed: 0, forceSync: false }
       sessions.set(sessionID, created)
       return created
     }
@@ -184,7 +200,7 @@ export const make = (options: {
 
     const append: Interface["append"] = (sessionID, definition, data, appendOptions) =>
       Effect.gen(function* () {
-        const created = yield* Clock.currentTimeMillis
+        const created = appendOptions?.created ?? (yield* Clock.currentTimeMillis)
         // Capture the publisher's Location now: the writer fiber runs without one.
         let location = appendOptions?.location
         if (!location) {
@@ -204,11 +220,23 @@ export const make = (options: {
           ...(appendOptions?.commit ? { commit: appendOptions.commit } : {}),
         }
         const payload = toPayload(item) as Event.Payload<typeof definition>
-        if (globalCount >= HARD_GLOBAL_EVENTS || globalBytes >= HARD_GLOBAL_BYTES) {
-          dropped++
-          return payload
-        }
         const session = state(sessionID)
+        const underPressure =
+          session.forceSync ||
+          session.items.length >= SESSION_HARD_EVENTS ||
+          session.bytes >= SESSION_HARD_BYTES ||
+          globalCount >= HARD_GLOBAL_EVENTS ||
+          globalBytes >= HARD_GLOBAL_BYTES
+        if (underPressure) {
+          if (!appendOptions?.fallback) {
+            dropped++
+            return payload
+          }
+          fallbacked++
+          return yield* appendOptions.fallback(payload.id).pipe(
+            Effect.map((published) => published as Event.Payload<typeof definition>),
+          )
+        }
         const bytes = measure(item)
         session.items.push(item)
         session.bytes += bytes
@@ -231,8 +259,15 @@ export const make = (options: {
         const session = sessions.get(sessionID)
         if (!session || session.flushed >= session.appended) return
         const target = session.appended
-        // An explicit barrier is allowed to block: flush inline under the same permit as the writer.
-        while (session.flushed < target) yield* flushExclusive
+        // An explicit barrier is allowed to block, but not forever: a stuck writer marks
+        // the Session degraded so later appends publish synchronously.
+        const completed = yield* Effect.timeoutOption(
+          Effect.gen(function* () {
+            while (session.flushed < target) yield* flushExclusive
+          }),
+          "5 seconds",
+        )
+        if (Option.isNone(completed)) session.forceSync = true
       }).pipe(Effect.orDie)
 
     const snapshot = (sessionID: string) => {
@@ -273,7 +308,7 @@ export const make = (options: {
       barrier,
       snapshot,
       pending,
-      degraded: () => ({ dropped, forced }),
+      degraded: () => ({ dropped, forced, fallback: fallbacked }),
       discard,
       flush: drain.pipe(Effect.orDie),
     }
