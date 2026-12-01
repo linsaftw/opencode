@@ -11,7 +11,7 @@
 // scoped suite can change those without breaking this probe. Deterministic seed,
 // warmup + measured iterations, one JSON line per scenario, scoped teardown.
 import { expect } from "bun:test"
-import { sql } from "drizzle-orm"
+import { eq, sql } from "drizzle-orm"
 import { Cause, Deferred, Effect, Fiber, Exit, type Scope } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Bus } from "@opencode/core/bus"
@@ -26,7 +26,11 @@ import { SessionMessage } from "@opencode/core/session/message"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionSearch } from "@opencode/core/session/search"
 import { SessionStore } from "@opencode/core/session/store"
+import { EventTable } from "@opencode/core/event/sql"
 import { SessionTable } from "@opencode/core/session/sql"
+import { Agent } from "@opencode/schema/agent"
+import { Model } from "@opencode/schema/model"
+import { Provider } from "@opencode/schema/provider"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { testEffect } from "../../lib/effect"
 
@@ -337,9 +341,12 @@ it.live(
       yield* Deferred.await(held)
       const assistantMessageID = SessionMessage.ID.make("msg_wc_first_step")
       const before = performance.now()
-      const event = yield* bus.publishDeferred(SessionEvent.Step.FirstToken, {
+      const event = yield* bus.publishDeferred(SessionEvent.Step.Started, {
         sessionID: firstStepID,
+        agent: Agent.ID.make("build"),
+        model: { id: Model.ID.make("test-model"), providerID: Provider.ID.make("test") },
         assistantMessageID,
+        started: 0,
       })
       const wallMs = Number((performance.now() - before).toFixed(3))
       const pending = bus.buffer.pending(firstStepID).count
@@ -354,10 +361,15 @@ it.live(
           pending,
         }),
       )
-      expect(event.type).toBe(SessionEvent.Step.FirstToken.type)
+      expect(event.type).toBe(SessionEvent.Step.Started.type)
       expect(pending).toBeGreaterThan(0)
       expect(wallMs).toBeLessThan(25)
       yield* Fiber.join(competitor)
+      yield* bus.buffer.barrier(firstStepID)
+      const rows = yield* db.select().from(EventTable).where(eq(EventTable.id, event.id)).all()
+      expect(rows).toHaveLength(1)
+      const store = yield* SessionStore.Service
+      expect((yield* store.context(firstStepID)).some((message) => message.id === assistantMessageID)).toBe(true)
     }),
   120_000,
 )

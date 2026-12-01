@@ -85,6 +85,8 @@ export interface Interface {
   /** Buffered payloads for a Session, oldest first, without flushing them. */
   readonly snapshot: (sessionID: string) => ReadonlyArray<Event.Payload>
   readonly pending: (sessionID?: string) => Pending
+  /** Whether any durable event for the Session is still uncommitted. */
+  readonly pendingDurable: (sessionID: string) => boolean
   readonly degraded: () => Degraded
   readonly discard: (sessionID: string) => Effect.Effect<void>
   /** Drains every pending event now. Used by tests and the layer finalizer. */
@@ -96,6 +98,8 @@ type SessionState = {
   bytes: number
   appended: number
   flushed: number
+  /** Uncommitted durable items still in `items`. */
+  durable: number
   /** A barrier timed out or the Session hit a hard cap: new appends publish synchronously. */
   forceSync: boolean
 }
@@ -140,7 +144,7 @@ export const make = (options: {
     const state = (sessionID: string) => {
       const existing = sessions.get(sessionID)
       if (existing) return existing
-      const created: SessionState = { items: [], bytes: 0, appended: 0, flushed: 0, forceSync: false }
+      const created: SessionState = { items: [], bytes: 0, appended: 0, flushed: 0, durable: 0, forceSync: false }
       sessions.set(sessionID, created)
       return created
     }
@@ -161,6 +165,7 @@ export const make = (options: {
         const freed = removed.reduce((total, item) => total + measure(item), 0)
         slot.state.bytes -= freed
         slot.state.flushed += removed.length
+        slot.state.durable -= removed.filter((item) => item.definition.durable !== undefined).length
         globalCount -= removed.length
         globalBytes -= freed
         if (slot.state.items.length === 0) {
@@ -241,6 +246,7 @@ export const make = (options: {
         session.items.push(item)
         session.bytes += bytes
         session.appended++
+        if (definition.durable) session.durable++
         globalCount++
         globalBytes += bytes
         if (
@@ -290,6 +296,8 @@ export const make = (options: {
       return { count: session?.items.length ?? 0, bytes: session?.bytes ?? 0 }
     }
 
+    const pendingDurable = (sessionID: string) => (sessions.get(sessionID)?.durable ?? 0) > 0
+
     const discard = (sessionID: string) =>
       Effect.sync(() => {
         const session = sessions.get(sessionID)
@@ -308,6 +316,7 @@ export const make = (options: {
       barrier,
       snapshot,
       pending,
+      pendingDurable,
       degraded: () => ({ dropped, forced, fallback: fallbacked }),
       discard,
       flush: drain.pipe(Effect.orDie),

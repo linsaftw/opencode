@@ -112,11 +112,20 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
   readonly buffer?: Bus.Interface["buffer"]
 }, input: Input) => {
   const buffer = bus.buffer
+  // Only these durable events are safe to defer: their parts already exist and every
+  // reader flushes them through SessionHistory / SessionStore read-through barriers.
+  const deferred = new Set<string>([
+    SessionEvent.Step.Started.type,
+    SessionEvent.Tool.Called.type,
+  ])
   const send = <D extends Event.Definition, E = never>(
     definition: D,
     data: Event.Data<D>,
     options?: Bus.PublishOptions<E>,
-  ) => bus.publish(definition, data, options)
+  ) =>
+    bus.publishDeferred && deferred.has(definition.type)
+      ? bus.publishDeferred(definition, data, options)
+      : bus.publish(definition, data, options)
   // Flushing buffered fragments before a durable boundary keeps the live order intact.
   const sync = () => (buffer ? buffer.barrier(input.sessionID) : Effect.void)
   const deltaBatchInterval = 100

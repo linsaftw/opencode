@@ -312,7 +312,7 @@ export const make = Effect.gen(function* () {
           if (usage) yield* Effect.annotateCurrentSpan("opencode.usage.cost_usd", usage.cost)
           if (record.failure) yield* publisher.publishStepFailure({ ...usage, snapshot, files })
           if (record.finish && usage && !record.failure)
-            yield* bus.publish(SessionEvent.Step.Ended, {
+            yield* bus.publishDeferred(SessionEvent.Step.Ended, {
               sessionID: input.sessionID,
               assistantMessageID: yield* publisher.startAssistant(),
               finish: record.finish.finish,
@@ -323,6 +323,9 @@ export const make = Effect.gen(function* () {
               files,
             })
         }
+        // A step boundary must be durable before the attempt returns: direct readers of
+        // session_message/session_part do not use the history read-through path.
+        yield* publisher.settle()
 
         if (llmError && retry?.retry && tools.declines.length === 0 && !tools.interrupted)
           return Outcome.Retry({ error: llmError, decision: retry, freshAssistant: true })

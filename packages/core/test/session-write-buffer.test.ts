@@ -441,4 +441,39 @@ describe("store read-your-writes overlay", () => {
       expect((yield* inbox.list(sessionID)).map((item) => item.id)).toContain(inboxID)
     }),
   )
+
+  itStore.effect("deferred step start is visible to history, store, and replay before its flush", () =>
+    Effect.gen(function* () {
+      const { database, bus } = yield* seedSession
+      const event = yield* bus.publishDeferred(SessionEvent.Step.Started, {
+        sessionID,
+        agent: Agent.ID.make("build"),
+        model: assistantModel,
+        assistantMessageID: messageID,
+        started: 0,
+      })
+      expect(bus.buffer.pendingDurable(sessionID)).toBe(true)
+      const history = yield* SessionHistory.load(database.db, sessionID, "latest")
+      expect(history.some((message) => message.type === "assistant" && message.id === messageID)).toBe(true)
+      const store = yield* SessionStore.Service
+      expect((yield* store.context(sessionID)).some((message) => message.id === messageID)).toBe(true)
+      // Replay reads the same aggregate: it must observe the flushed deferred event.
+      const latest = yield* Bus.latestSequence(database.db, sessionID)
+      yield* bus.replay({
+        id: Event.ID.create(),
+        created: 0,
+        aggregateID: sessionID,
+        seq: latest + 1,
+        type: Bus.versionedType(SessionEvent.Renamed.type, 1),
+        data: { sessionID, title: "after deferred" },
+      })
+      yield* bus.buffer.barrier(sessionID)
+      const rows = yield* database.db
+        .select()
+        .from(EventTable)
+        .where(eq(EventTable.aggregate_id, sessionID))
+        .all()
+      expect(rows.filter((row) => row.id === event.id)).toHaveLength(1)
+    }),
+  )
 })

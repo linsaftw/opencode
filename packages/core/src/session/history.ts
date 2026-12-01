@@ -8,6 +8,7 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionLegacy } from "@opencode/schema/session-legacy"
 import { Database } from "../database/database.js"
 import { DatabaseBatch } from "../database/batch.js"
+import { Bus } from "../bus.js"
 import { MessageDecodeError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import { type Adapter, update } from "./message-updater.js"
@@ -488,11 +489,23 @@ export const overlayBuffered = (
   })
 }
 
+/**
+ * Read-through barrier: if durable events for the Session are still buffered, flush them
+ * before reading rows, so history/store readers see exactly the state a later flush
+ * produces. Ephemeral fragments stay buffered and are overlaid by readers that need them.
+ */
+const flushBufferedDurable = (sessionID: SessionSchema.ID) =>
+  Effect.gen(function* () {
+    const bus = Option.getOrUndefined(yield* Effect.serviceOption(Bus.Service))
+    if (bus?.buffer.pendingDurable(sessionID)) yield* bus.buffer.barrier(sessionID)
+  })
+
 export const load = Effect.fn("SessionHistory.load")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
   boundary: Boundary,
 ) {
+  yield* flushBufferedDurable(sessionID)
   return (yield* messageEntries(db, sessionID, boundary)).map((entry) => entry.message)
 })
 
@@ -502,6 +515,7 @@ export const entriesForRunner = Effect.fn("SessionHistory.entriesForRunner")(fun
   instructions: Instructions.List,
   boundary: Boundary,
 ) {
+  yield* flushBufferedDurable(sessionID)
   return yield* db
     .transaction(() =>
       Effect.gen(function* () {
@@ -522,6 +536,7 @@ export const preview = Effect.fn("SessionHistory.preview")(function* (
   boundary: Boundary,
 ) {
   const observed = yield* Instructions.read(instructions)
+  yield* flushBufferedDurable(sessionID)
   return yield* db
     .transaction(() =>
       Effect.gen(function* () {
@@ -550,6 +565,7 @@ export const synthetics = Effect.fn("SessionHistory.synthetics")(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
 ) {
+  yield* flushBufferedDurable(sessionID)
   const compaction = yield* latestCompaction(db, sessionID, "latest")
   const rows = yield* db
     .select()
@@ -575,6 +591,7 @@ export const incompleteAssistants = Effect.fn("SessionHistory.incompleteAssistan
   db: DatabaseService,
   sessionID: SessionSchema.ID,
 ) {
+  yield* flushBufferedDurable(sessionID)
   const compaction = yield* latestCompaction(db, sessionID, "latest")
   const rows = yield* db
     .select()

@@ -113,6 +113,8 @@ const layer = Layer.effect(
       sessionID: Session.ID,
       messages: ReadonlyArray<M>,
     ) => SessionHistory.overlayBufferedDeltas(messages, bus.buffer.snapshot(sessionID))
+    const flushDurable = (sessionID: Session.ID) =>
+      bus.buffer.pendingDurable(sessionID) ? bus.buffer.barrier(sessionID) : Effect.void
 
     /** One page of a session's message rows, oldest first within the page when paging backwards. */
     const messageRows = Effect.fnUntraced(function* (input: MessagesInput) {
@@ -202,12 +204,14 @@ const layer = Layer.effect(
         return (direction === "previous" ? rows.toReversed() : rows).map((row) => fromRow(row))
       }),
       messages: Effect.fn("SessionStore.messages")(function* (input) {
+        yield* flushDurable(input.sessionID)
         const messages = yield* SessionHistory.decodeMessageRows(db, yield* messageRows(input))
         return withBuffered(input.sessionID, messages).map((message: SessionMessage.Info) =>
           LiveToolMetadata.overlay(message),
         )
       }),
       messagesWithRefs: Effect.fn("SessionStore.messagesWithRefs")(function* (input) {
+        yield* flushDurable(input.sessionID)
         const messages = yield* SessionHistory.decodeMessageRowsWithRefs(db, yield* messageRows(input))
         return withBuffered(input.sessionID, messages).map((message: SessionMessage.MediaInfo) =>
           LiveToolMetadata.overlay(message),
@@ -219,6 +223,7 @@ const layer = Layer.effect(
         ),
       ),
       lastAssistantAfter: Effect.fn("SessionStore.lastAssistantAfter")(function* (input) {
+        yield* flushDurable(input.sessionID)
         let cursorSeq: number | undefined
         while (true) {
           const rows = yield* db
