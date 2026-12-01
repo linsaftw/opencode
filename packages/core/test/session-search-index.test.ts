@@ -216,9 +216,9 @@ describe("SessionSearchIndex", () => {
         compact: yield* hash("compact"),
         text: yield* hash("text"),
       }).toEqual({
-        version: 1,
-        compact: "2e71a11e28e2a65887e43b78786ab1b19d4c2f57f758008f7c8aa13a8a13ca36",
-        text: "26eb886bf1c5d1098ded9280ba792b37c46bdb8fd3ed2d81b4efc8f6ad0f8437",
+        version: 2,
+        compact: "6f0c1112cd15ca2a4540defb217b215d443ec306ceb3d56a0abb48bbb1f67ee6",
+        text: "44cce3df006ae43f471d7aa9df6e7c3d40e9245e2b8b8aebae430b126a0b992a",
       })
     }),
   )

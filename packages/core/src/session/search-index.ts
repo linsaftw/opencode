@@ -19,7 +19,7 @@ import { SessionMessage } from "./message.js"
 type DatabaseService = Database.Interface["db"]
 
 /** Bump when the columns, tokenizer, triggers or extracted text change, so {@link ensure} rebuilds. */
-export const Version = 1
+export const Version = 2
 
 export type Layout = "compact" | "text"
 
@@ -301,9 +301,20 @@ const reindex = (layout: Layout, id: string, session: string) =>
        INSERT INTO session_search_document (source_id, session_id, ${Columns})
          SELECT source_id, session_id, ${Columns} FROM session_search_source WHERE source_id = ${id};`
 
+// An insert trigger only ever sees a source that did not exist (message/session ids are unique and
+// REPLACE fires the delete trigger first), so it can skip the remove that update/part triggers need.
+const reindexInsert = (layout: Layout, id: string, session: string) =>
+  layout === "compact"
+    ? `INSERT INTO session_search_document (source_id, session_id) VALUES (${id}, ${session});
+       INSERT INTO session_search (rowid, ${Columns})
+         SELECT last_insert_rowid(), source.title, source.summary, source.user_text, source.assistant_text
+         FROM session_search_source AS source WHERE source.source_id = ${id};`
+    : `INSERT INTO session_search_document (source_id, session_id, ${Columns})
+         SELECT source_id, session_id, ${Columns} FROM session_search_source WHERE source_id = ${id};`
+
 /** A streaming assistant is not indexed until it finishes, so it keeps its last finished text meanwhile. */
 const sourceTriggers = (layout: Layout) => ({
-  session_search_message_insert: `AFTER INSERT ON session_message WHEN NEW.type IN (${Indexed}) AND ${finished("NEW")} BEGIN ${reindex(layout, "NEW.id", "NEW.session_id")} END`,
+  session_search_message_insert: `AFTER INSERT ON session_message WHEN NEW.type IN (${Indexed}) AND ${finished("NEW")} BEGIN ${reindexInsert(layout, "NEW.id", "NEW.session_id")} END`,
   session_search_message_update: `AFTER UPDATE OF type, data ON session_message WHEN (NEW.type IN (${Indexed}) AND ${finished("NEW")}) OR (OLD.type IN (${Indexed}) AND NEW.type NOT IN (${Indexed})) BEGIN ${reindex(layout, "NEW.id", "NEW.session_id")} END`,
   session_search_message_delete: `AFTER DELETE ON session_message WHEN OLD.type IN (${Indexed}) BEGIN ${remove(layout, "OLD.id")} END`,
   session_search_part_insert: `AFTER INSERT ON session_part WHEN NEW.type = 'text' AND ${parentFinished("NEW")} BEGIN ${reindex(layout, "NEW.message_id", "NEW.session_id")} END`,
@@ -311,7 +322,7 @@ const sourceTriggers = (layout: Layout) => ({
   // In a cascade from session_message or session_v2, the parent row is already gone, so this is skipped and the
   // message's own trigger removes the entry.
   session_search_part_delete: `AFTER DELETE ON session_part WHEN OLD.type = 'text' AND EXISTS (SELECT 1 FROM session_v2 AS s WHERE s.id = OLD.session_id) AND ${parentFinished("OLD")} BEGIN ${reindex(layout, "OLD.message_id", "OLD.session_id")} END`,
-  session_search_session_insert: `AFTER INSERT ON session_v2 WHEN trim(coalesce(NEW.title, '')) <> '' BEGIN ${reindex(layout, "NEW.id", "NEW.id")} END`,
+  session_search_session_insert: `AFTER INSERT ON session_v2 WHEN trim(coalesce(NEW.title, '')) <> '' BEGIN ${reindexInsert(layout, "NEW.id", "NEW.id")} END`,
   session_search_session_update: `AFTER UPDATE OF title ON session_v2 WHEN NEW.title IS NOT OLD.title BEGIN ${reindex(layout, "NEW.id", "NEW.id")} END`,
   session_search_session_delete: `AFTER DELETE ON session_v2 BEGIN ${remove(layout, "OLD.id")} END`,
 })
