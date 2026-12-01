@@ -13,7 +13,6 @@ import {
   Exit,
   FiberSet,
   Layer,
-  Ref,
   Schema,
   Scope,
   Semaphore,
@@ -125,8 +124,10 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Wo
 interface Connection {
   readonly driver: WorkspaceDriver.Interface
   readonly environment: EnvironmentDriver.Driver
-  readonly lastActivity: Ref.Ref<number>
-  readonly active: Ref.Ref<number>
+  /** Mutated only while holding `locks.withLock(workspaceID)`. */
+  lastActivity: number
+  /** Mutated only while holding `locks.withLock(workspaceID)`. */
+  active: number
   readonly scope: Scope.Closeable
 }
 
@@ -168,7 +169,8 @@ const layer = (options: Options) =>
       const fork = yield* FiberSet.makeRuntime<never, void, never>()
       const idleThreshold = Duration.toMillis(options.idleThreshold ?? Duration.minutes(20))
       const keepWarm = options.keepWarm === undefined ? idleThreshold : Duration.toMillis(options.keepWarm)
-      const scheduledIdleAt = yield* Ref.make<number | undefined>(undefined)
+      // Mutated only while holding `idleAlarmSemaphore`.
+      let scheduledIdleAt: number | undefined
       // In-memory mirror of the KV idle index. Every write goes through armIdle/disarmIdle; reconcile() rebuilds it from KV.
       const pending = new Map<ID, number>()
       const scan = { at: Number.NEGATIVE_INFINITY }
@@ -186,6 +188,23 @@ const layer = (options: Options) =>
         if (!row) return yield* new NotFound({ workspaceID })
         return row
       })
+
+      const assertProvider = (workspaceID: ID, provider: string, existingProvider: string) =>
+        existingProvider === provider
+          ? Effect.void
+          : Effect.fail(new CreateConflict({ workspaceID, provider, existingProvider }))
+
+      const insertRow = (workspaceID: ID, provider: string, binding: WorkspaceDriver.Binding | null, now: number) =>
+        db
+          .insert(WorkspaceTable)
+          .values({ id: workspaceID, provider, binding, created_at: now, last_used_at: now })
+          .onConflictDoNothing()
+          .returning({ id: WorkspaceTable.id })
+          .get()
+          .pipe(
+            Effect.map((inserted) => inserted !== undefined),
+            Effect.orDie,
+          )
 
       const saveBinding = (workspaceID: ID, binding: WorkspaceDriver.Binding) =>
         db.update(WorkspaceTable).set({ binding }).where(eq(WorkspaceTable.id, workspaceID)).run().pipe(Effect.orDie)
@@ -256,26 +275,33 @@ const layer = (options: Options) =>
           Effect.gen(function* () {
             if (pending.size === 0) {
               if (!options.onIdleCleared) {
-                yield* Ref.set(scheduledIdleAt, undefined)
+                scheduledIdleAt = undefined
                 return
               }
-              const previous = yield* Ref.get(scheduledIdleAt)
-              if (!force && previous === undefined) return
+              if (!force && scheduledIdleAt === undefined) return
               yield* options.onIdleCleared().pipe(
-                Effect.tap(() => Ref.set(scheduledIdleAt, undefined)),
+                Effect.tap(() =>
+                  Effect.sync(() => {
+                    scheduledIdleAt = undefined
+                  }),
+                ),
                 Effect.catchCause((cause) => Effect.logError("workspace idle clearing failed", cause)),
               )
               return
             }
             if (!options.onIdleScheduled) return
             const earliest = earliestPending()
-            if (!force && earliest === (yield* Ref.get(scheduledIdleAt))) return
+            if (!force && earliest === scheduledIdleAt) return
             yield* options.onIdleScheduled(earliest).pipe(
-              Effect.tap(() => Ref.set(scheduledIdleAt, earliest)),
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  scheduledIdleAt = earliest
+                }),
+              ),
               Effect.catchCause((cause) =>
-                Ref.set(scheduledIdleAt, undefined).pipe(
-                  Effect.andThen(Effect.logError("workspace idle scheduling failed", cause)),
-                ),
+                Effect.sync(() => {
+                  scheduledIdleAt = undefined
+                }).pipe(Effect.andThen(Effect.logError("workspace idle scheduling failed", cause))),
               ),
             )
           }),
@@ -339,8 +365,8 @@ const layer = (options: Options) =>
         const connection: Connection = {
           driver,
           environment,
-          lastActivity: yield* Ref.make(now),
-          active: yield* Ref.make(0),
+          lastActivity: now,
+          active: 0,
           scope,
         }
         connections.set(workspaceID, connection)
@@ -372,13 +398,13 @@ const layer = (options: Options) =>
                 if (dueAt === undefined) pending.delete(workspaceID)
                 else pending.set(workspaceID, dueAt)
 
-                if (connection && (yield* Ref.get(connection.active)) > 0) {
+                if (connection && connection.active > 0) {
                   // Push past deadlines forward while an operation is still running (same grace as before the mirror).
                   if (dueAt !== undefined && now >= dueAt) yield* armIdle(workspaceID, now + idleThreshold)
                   return undefined
                 }
 
-                const lastActivity = connection ? yield* Ref.get(connection.lastActivity) : undefined
+                const lastActivity = connection?.lastActivity
                 const suspendAt = dueAt ?? (lastActivity !== undefined ? lastActivity + idleThreshold : undefined)
 
                 if (suspendAt === undefined || now < suspendAt) {
@@ -461,43 +487,16 @@ const layer = (options: Options) =>
           const workspaceID = input.id ?? ID.create()
           return yield* locks.withLock(workspaceID)(
             Effect.gen(function* () {
-              const existing = yield* db
-                .select({ provider: WorkspaceTable.provider })
-                .from(WorkspaceTable)
-                .where(eq(WorkspaceTable.id, workspaceID))
-                .get()
-                .pipe(Effect.orDie)
+              const existing = yield* find(workspaceID)
               if (existing) {
-                if (existing.provider === input.provider) return workspaceID
-                return yield* new CreateConflict({
-                  workspaceID,
-                  provider: input.provider,
-                  existingProvider: existing.provider,
-                })
+                yield* assertProvider(workspaceID, input.provider, existing.provider)
+                return workspaceID
               }
               yield* registry.get(input.provider)
-              const now = yield* Clock.currentTimeMillis
-              const inserted = yield* db
-                .insert(WorkspaceTable)
-                .values({
-                  id: workspaceID,
-                  provider: input.provider,
-                  binding: null,
-                  created_at: now,
-                  last_used_at: now,
-                })
-                .onConflictDoNothing()
-                .returning({ id: WorkspaceTable.id })
-                .get()
-                .pipe(Effect.orDie)
-              if (inserted) return workspaceID
+              if (yield* insertRow(workspaceID, input.provider, null, yield* Clock.currentTimeMillis))
+                return workspaceID
               const row = yield* load(workspaceID).pipe(Effect.orDie)
-              if (row.provider !== input.provider)
-                return yield* new CreateConflict({
-                  workspaceID,
-                  provider: input.provider,
-                  existingProvider: row.provider,
-                })
+              yield* assertProvider(workspaceID, input.provider, row.provider)
               return workspaceID
             }),
           )
@@ -508,35 +507,16 @@ const layer = (options: Options) =>
           return yield* locks.withLock(workspaceID)(
             Effect.gen(function* () {
               const now = yield* Clock.currentTimeMillis
-              const inserted = yield* db
-                .insert(WorkspaceTable)
-                .values({
-                  id: workspaceID,
-                  provider: input.provider,
-                  binding: input.binding,
-                  created_at: now,
-                  last_used_at: now,
-                })
-                .onConflictDoNothing()
-                .returning({ id: WorkspaceTable.id })
-                .get()
-                .pipe(Effect.orDie)
-              if (inserted) return workspaceID
+              if (yield* insertRow(workspaceID, input.provider, input.binding, now)) return workspaceID
 
               const existing = yield* load(workspaceID).pipe(Effect.orDie)
-              if (existing.provider !== input.provider) {
-                return yield* new CreateConflict({
-                  workspaceID,
-                  provider: input.provider,
-                  existingProvider: existing.provider,
-                })
-              }
+              yield* assertProvider(workspaceID, input.provider, existing.provider)
               homes.delete(workspaceID)
               const old = connections.get(workspaceID)
               if (old) {
                 connections.delete(workspaceID)
                 // If an op is still running on the old binding, let its last release close the old scope cleanly.
-                if ((yield* Ref.get(old.active)) === 0) yield* closeScope(old.scope)
+                if (old.active === 0) yield* closeScope(old.scope)
               }
               yield* db
                 .update(WorkspaceTable)
@@ -574,8 +554,8 @@ const layer = (options: Options) =>
                   Effect.gen(function* () {
                     const connection = yield* open(workspaceID)
                     if (!connection) return undefined
-                    yield* Ref.set(connection.lastActivity, yield* Clock.currentTimeMillis)
-                    yield* Ref.update(connection.active, (active) => active + 1)
+                    connection.lastActivity = yield* Clock.currentTimeMillis
+                    connection.active += 1
                     return connection
                   }),
                 )
@@ -587,10 +567,10 @@ const layer = (options: Options) =>
             (connection) =>
               locks.withLock(workspaceID)(
                 Effect.gen(function* () {
-                  const active = yield* Ref.updateAndGet(connection.active, (count) => count - 1)
+                  connection.active -= 1
                   const now = yield* Clock.currentTimeMillis
-                  yield* Ref.set(connection.lastActivity, now)
-                  if (active > 0) return
+                  connection.lastActivity = now
+                  if (connection.active > 0) return
                   // Connection was detached by re-attach or destroy while this op ran: close only its own scope.
                   if (connections.get(workspaceID) !== connection) return yield* closeScope(connection.scope)
                   yield* touch(workspaceID, now)

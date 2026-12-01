@@ -64,7 +64,10 @@ after each step that has tool calls, with every step's response (`{ message, usa
 them. Tools are an array, sent in the order given so the provider can reuse its cached prompt prefix. Each tool has a
 `name`, and two tools with the same name fail the request. Tool arguments that are not valid JSON go back to the model
 as an error result so it can retry. A step that hits the output token limit ends the loop without running its tool
-calls, which may be cut off. A forced `toolChoice` applies to the first step only; later steps use `auto`. `tool` takes
+calls, which may be cut off. `toolChoice` takes a mode (`"auto"`, `"none"` or `"required"`) or
+`{ type: "tool", name: "weather" }` to force one of the request's tools; a string is always a mode. With `tool(...)`
+values the name is checked at compile time, and a name that none of the request's tools has fails before sending. A
+forced `toolChoice` applies to the first step only; later steps use `auto`. `tool` takes
 a plain `async` execute; a throw or rejection goes back to the model as an error result, and `signal` aborts when the
 loop is interrupted.
 `input` is an Effect Schema or a [Standard Schema](https://standardschema.dev) (Zod, Valibot, ArkType, ...) that
@@ -176,9 +179,18 @@ try {
   if (!(error instanceof AIError)) throw error
   error.status // HTTP status, when the failure came from a response
   error.code // provider error code such as "model_not_found", when known
-  error.isRetryable // whether sending the same request again may succeed
   error.retryAfterMs // delay the provider asked for, when known
 }
+```
+
+`isRetryable` and `isContextOverflow` take any failure and say whether it is an `AIError` worth sending again, or one the
+provider rejected because the request is longer than the model's context window:
+
+```ts
+import { isContextOverflow, isRetryable } from "@opencode/ai"
+
+isContextOverflow(error) // compact the conversation, then send it again
+isRetryable(error) // send the same request again, after error.retryAfterMs when set
 ```
 
 ### Raw provider events
@@ -1145,7 +1157,7 @@ const program = Effect.gen(function* () {
   status.progress // 0..1, only when the provider reports it
 
   const response = yield* ai.video.result(model, job.id)
-  yield* Media.write(response.video, "./kitten.mp4") // streams the download to disk
+  yield* Media.write(response.videos[0], "./kitten.mp4") // streams the download to disk
 })
 ```
 
@@ -1220,7 +1232,7 @@ import { ai } from "@opencode/ai"
 
 const job = await ai.video.start({ model, prompt })
 const status = await ai.video.status(model, job.id)
-if (status.status === "completed") await ai.write((await ai.video.result(model, job.id)).video, "./kite.mp4")
+if (status.status === "completed") await ai.write((await ai.video.result(model, job.id)).videos[0], "./kite.mp4")
 ```
 
 ## Public API
@@ -1816,7 +1828,7 @@ Additional provider entrypoints include:
 
 Request options in order of stability:
 
-1. **Portable knobs** — `maxTokens`, `temperature`, `topP`, `topK`, `frequencyPenalty`, `presencePenalty`, `seed` and `stop`, at the top level of a text request. `GENERATION_KEYS` lists them.
+1. **Portable knobs** — `maxTokens`, `temperature`, `topP`, `topK`, `frequencyPenalty`, `presencePenalty`, `seed` and `stop`, at the top level of a text request. `GENERATION_KEYS` from `@opencode/ai/route` lists them.
 2. **`affinity`** — stable cache affinity, lowered by each protocol to its provider's field (OpenAI `prompt_cache_key`, xAI `x-grok-conv-id`, …).
 3. **`providerOptions: { ... }`** — flat options inferred from the selected model (OpenAI `store`, Anthropic `thinking`, Gemini `thinkingConfig`, OpenRouter routing).
 4. **`http: { headers, timeout, fetch, query, body, encoding, tls }`** — per-request HTTP settings. `headers` merge over the provider's, `timeout` is milliseconds, `false` or `{ total, headers, chunk }`, and `fetch` (requests only) sends the call through your own `fetch`. `query` and `body` are last-resort serializable overlays merged into the final HTTP request; reach for `body` only when a stable typed path doesn't yet exist. Models and routes take the same `http` under their options, without `fetch`.

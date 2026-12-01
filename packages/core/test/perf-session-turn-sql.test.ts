@@ -3,7 +3,8 @@
 // wrapper around the Effect SqlClient records every statement by normalized text.
 // PROBE_OUT=<file> writes the statement table and a final table dump as JSON.
 import { expect } from "bun:test"
-import { Auth, LLMEvent } from "@opencode/ai/effect"
+import { LLMEvent } from "@opencode/ai/effect"
+import { Auth } from "@opencode/ai/route"
 import { OpenAIChat } from "@opencode/ai/protocols/openai-chat"
 import { TestLLM } from "@opencode/ai/testing"
 import { Database } from "@opencode/core/database/database"
