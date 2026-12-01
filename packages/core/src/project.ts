@@ -66,6 +66,8 @@ export const root = Effect.fn("Project.root")(
 )
 
 export const ACTIVATE_INTERVAL = 60_000
+/** Icon files change rarely; redeploying the scan on every resolve made each session create walk the worktree again. */
+export const ICON_REFRESH_INTERVAL = 60_000
 const SWEEP_INTERVAL = Duration.hours(1)
 
 export interface Options {
@@ -160,23 +162,29 @@ const layer = Layer.effect(
 
     const directoryID = (directory: AbsolutePath) => ID.make(Hash.fast(`directory:${directory}`))
     const announcing = new Set<string>()
+    const iconRefreshed = new Map<ID, number>()
     const persist = Effect.fnUntraced(function* (project: Resolved, local = true) {
       const previous = local
         ? yield* db
-            .select({ canonical: ProjectTable.worktree })
+            .select({ canonical: ProjectTable.worktree, vcs: ProjectTable.vcs, archived: ProjectTable.time_archived })
             .from(ProjectTable)
             .where(eq(ProjectTable.id, project.id))
             .get()
             .pipe(Effect.orDie)
         : undefined
-      yield* upsertProject(db, project).pipe(Effect.orDie)
-      const unarchived = yield* db
-        .update(ProjectTable)
-        .set({ time_archived: null, time_updated: sql`${ProjectTable.time_updated}` })
-        .where(and(eq(ProjectTable.id, project.id), isNotNull(ProjectTable.time_archived)))
-        .returning()
-        .get()
-        .pipe(Effect.orDie)
+      // Resolving the same directory again is the common path; only write when a stored fact would change.
+      const vcs = project.vcs?.type ?? null
+      if (!previous || (previous.vcs ?? null) !== vcs) yield* upsertProject(db, project).pipe(Effect.orDie)
+      const unarchived =
+        previous?.archived == null
+          ? undefined
+          : yield* db
+              .update(ProjectTable)
+              .set({ time_archived: null, time_updated: sql`${ProjectTable.time_updated}` })
+              .where(and(eq(ProjectTable.id, project.id), isNotNull(ProjectTable.time_archived)))
+              .returning()
+              .get()
+              .pipe(Effect.orDie)
       // Clones share a project ID; only replace a canonical directory that is gone.
       const replaced =
         local &&
@@ -194,11 +202,20 @@ const layer = Layer.effect(
       const changed = replaced ?? unarchived
       if (changed) yield* bus.publish(ProjectSchema.Event.Updated, fromRow(changed))
       if (local) {
-        yield* ProjectIcon.refresh(fs, db, project.id).pipe(
-          Effect.flatMap((row) => (row ? bus.publish(ProjectSchema.Event.Updated, fromRow(row)) : Effect.void)),
-          Effect.ignoreCause,
-          Effect.forkIn(scope),
-        )
+        const timestamp = now()
+        const lastIcon = iconRefreshed.get(project.id)
+        if (replaced !== undefined || lastIcon === undefined || timestamp - lastIcon >= ICON_REFRESH_INTERVAL) {
+          if (iconRefreshed.size >= 512) {
+            const oldest = iconRefreshed.keys().next()
+            if (!oldest.done) iconRefreshed.delete(oldest.value)
+          }
+          iconRefreshed.set(project.id, timestamp)
+          yield* ProjectIcon.refresh(fs, db, project.id).pipe(
+            Effect.flatMap((row) => (row ? bus.publish(ProjectSchema.Event.Updated, fromRow(row)) : Effect.void)),
+            Effect.ignoreCause,
+            Effect.forkIn(scope),
+          )
+        }
       }
       if (!project.vcs) return project
       const directories: Array<{ projectID: ID; directory: AbsolutePath; strategy?: Worktree.StrategyID }> = [
