@@ -27,6 +27,32 @@ const fileDatabase = (directory: string) =>
 const directory = AbsolutePath.make("/project")
 const sessionID = Session.ID.make("ses_read_connection")
 
+const storeLayer = (tmp: string) =>
+  AppNodeBuilder.build(
+    LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionInbox.node, SessionStore.node]),
+    [
+      Bus.node.replace(Bus.configured({ persist: true })),
+      Database.node.replace(Database.configured({ path: path.join(tmp, "store.db") })),
+      Global.node.replace(global(tmp)),
+    ],
+  )
+
+const seedSession = (db: Database.Interface["db"], id = sessionID, title = "read") =>
+  Effect.gen(function* () {
+    yield* db
+      .insert(ProjectTable)
+      .values({ id: Project.ID.global, worktree: directory, sandboxes: [] })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+    yield* db
+      .insert(SessionTable)
+      .values({ id, project_id: Project.ID.global, slug: "read", directory, title, version: "test" })
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
+  })
+
 const runScoped = <A, E>(effect: Effect.Effect<A, E, Database.Service | Scope.Scope>, directory: string) =>
   effect.pipe(Effect.scoped, Effect.provide(fileDatabase(directory)), Effect.runPromise)
 
@@ -142,28 +168,9 @@ test("in-memory databases keep using the primary connection for reads", async ()
 
 test("read sees writes admitted through the synchronous inbox boundary", async () => {
   await using tmp = await tmpdir()
-  const layer = AppNodeBuilder.build(
-    LayerNode.group([Database.node, Bus.node, SessionProjector.node, SessionInbox.node, SessionStore.node]),
-    [
-      Bus.node.replace(Bus.configured({ persist: true })),
-      Database.node.replace(Database.configured({ path: path.join(tmp.path, "inbox.db") })),
-      Global.node.replace(global(tmp.path)),
-    ],
-  )
   const stored = await Effect.gen(function* () {
     const { db } = yield* Database.Service
-    yield* db
-      .insert(ProjectTable)
-      .values({ id: Project.ID.global, worktree: directory, sandboxes: [] })
-      .onConflictDoNothing()
-      .run()
-      .pipe(Effect.orDie)
-    yield* db
-      .insert(SessionTable)
-      .values({ id: sessionID, project_id: Project.ID.global, slug: "read-inbox", directory, title: "read", version: "test" })
-      .onConflictDoNothing()
-      .run()
-      .pipe(Effect.orDie)
+    yield* seedSession(db)
     const inbox = yield* SessionInbox.Service
     const bus = yield* Bus.Service
     const store = yield* SessionStore.Service
@@ -175,6 +182,83 @@ test("read sees writes admitted through the synchronous inbox boundary", async (
     })
     yield* bus.publish(SessionEvent.InboxDelivered, { sessionID, inboxID: id })
     return yield* store.message(id)
-  }).pipe(Effect.scoped, Effect.provide(layer), Effect.runPromise)
+  }).pipe(Effect.scoped, Effect.provide(storeLayer(tmp.path)), Effect.runPromise)
   expect(stored?.message.type).toBe("user")
+})
+
+test("session list returns immediately while a writer holds a transaction", async () => {
+  await using tmp = await tmpdir()
+  const result = await Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    yield* seedSession(db, sessionID, "before held writer")
+    const store = yield* SessionStore.Service
+    const started = yield* Deferred.make<void>()
+    const writer = yield* Effect.forkScoped(
+      db
+        .transaction(() =>
+          Effect.gen(function* () {
+            yield* db.update(SessionTable).set({ title: "held writer" }).run().pipe(Effect.orDie)
+            yield* Deferred.succeed(started, undefined)
+            yield* Effect.sleep("250 millis")
+          }),
+        )
+        .pipe(Effect.orDie),
+    )
+    yield* Deferred.await(started)
+    const began = performance.now()
+    const list = yield* store.list({ project: Project.ID.global, limit: 10 })
+    const took = performance.now() - began
+    yield* Fiber.join(writer)
+    return { list, took }
+  }).pipe(Effect.scoped, Effect.provide(storeLayer(tmp.path)), Effect.runPromise)
+  expect(result.list).toHaveLength(1)
+  // The held write is invisible and must not queue the read behind it.
+  expect(result.list[0]?.title).toBe("before held writer")
+  expect(result.took).toBeLessThan(125)
+})
+
+test("session list sees a committed rename", async () => {
+  await using tmp = await tmpdir()
+  const list = await Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    yield* seedSession(db, sessionID, "original")
+    const bus = yield* Bus.Service
+    const store = yield* SessionStore.Service
+    yield* bus.publish(SessionEvent.Renamed, { sessionID, title: "renamed" })
+    return yield* store.list({ project: Project.ID.global, limit: 10 })
+  }).pipe(Effect.scoped, Effect.provide(storeLayer(tmp.path)), Effect.runPromise)
+  expect(list[0]?.title).toBe("renamed")
+})
+
+test("listSuspended sees a committed claim and is not blocked by a held writer", async () => {
+  await using tmp = await tmpdir()
+  const result = await Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    yield* seedSession(db)
+    const store = yield* SessionStore.Service
+    yield* store.claim(sessionID)
+    const committed = yield* store.listSuspended()
+
+    const started = yield* Deferred.make<void>()
+    const writer = yield* Effect.forkScoped(
+      db
+        .transaction(() =>
+          Effect.gen(function* () {
+            yield* db.update(SessionTable).set({ title: "held writer" }).run().pipe(Effect.orDie)
+            yield* Deferred.succeed(started, undefined)
+            yield* Effect.sleep("250 millis")
+          }),
+        )
+        .pipe(Effect.orDie),
+    )
+    yield* Deferred.await(started)
+    const began = performance.now()
+    const during = yield* store.listSuspended()
+    const took = performance.now() - began
+    yield* Fiber.join(writer)
+    return { committed, during, took }
+  }).pipe(Effect.scoped, Effect.provide(storeLayer(tmp.path)), Effect.runPromise)
+  expect(result.committed).toEqual([sessionID])
+  expect(result.during).toEqual([sessionID])
+  expect(result.took).toBeLessThan(125)
 })

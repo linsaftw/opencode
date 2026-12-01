@@ -157,6 +157,8 @@ export const make = (deps: Deps) => {
 
     // Runs inside Bus.publish's BEGIN IMMEDIATE transaction: pure flat db.* + Clock only.
     // Never touch Job's SynchronizedRef or open a nested transaction here.
+    // SessionStore.get and lastAssistantAfter intentionally read through the primary connection:
+    // this transaction has just released the claim, and the read side must see that view.
     const commit = () =>
       Effect.gen(function* () {
         box.postCommit = { type: "none" }

@@ -33,6 +33,7 @@ const directory = AbsolutePath.make("/project")
 const SEED = 0x5eed_1234
 const BATCH = 500
 const MESSAGES = 1_500
+const LIST_SESSIONS = 40
 const CONTENTION_MS = 25
 const WARMUP = 1
 const ITERATIONS = 7
@@ -116,6 +117,21 @@ const seed = (db: Database.Interface["db"]) =>
       .onConflictDoNothing()
       .run()
       .pipe(Effect.orDie)
+    yield* db
+      .insert(SessionTable)
+      .values(
+        Array.from({ length: LIST_SESSIONS }, (_, index) => ({
+          id: Session.ID.make(`ses_read_bench_list_${String(index).padStart(7, "0")}`),
+          project_id: Project.ID.global,
+          slug: `read-bench-list-${index}`,
+          directory,
+          title: `Read bench list ${index}`,
+          version: "test",
+        })),
+      )
+      .onConflictDoNothing()
+      .run()
+      .pipe(Effect.orDie)
     const now = Date.now()
     for (let start = 0; start < MESSAGES; start += BATCH) {
       const end = Math.min(MESSAGES, start + BATCH)
@@ -168,6 +184,8 @@ const withContention = <A, E, R>(
 
 interface Scenario<A> {
   readonly name: string
+  /** False for reads that must stay on the writer connection because a caller reads inside a write transaction. */
+  readonly improves: boolean
   readonly run: () => Effect.Effect<A, never, Database.Service | SessionStore.Service | SessionSearch.Service>
   readonly verify: (value: A) => void
 }
@@ -187,6 +205,7 @@ const benchmark = <A>(connection: "before" | "after", scenario: Scenario<A>) =>
     const output = {
       connection,
       scenario: scenario.name,
+      improves: scenario.improves,
       seed: SEED,
       count: ITERATIONS,
       warmup: WARMUP,
@@ -202,7 +221,29 @@ const benchmark = <A>(connection: "before" | "after", scenario: Scenario<A>) =>
 
 const scenarios = (): ReadonlyArray<Scenario<unknown>> => [
   {
+    name: "session-get",
+    // Stays on the writer: subagent settlement reads inside Bus.publish's write transaction.
+    improves: false,
+    run: () =>
+      Effect.gen(function* () {
+        const store = yield* SessionStore.Service
+        return yield* store.get(sessionID)
+      }).pipe(Effect.orDie),
+    verify: (value) => expect(value).toBeDefined(),
+  },
+  {
+    name: "session-list",
+    improves: true,
+    run: () =>
+      Effect.gen(function* () {
+        const store = yield* SessionStore.Service
+        return yield* store.list({ project: Project.ID.global, limit: 20 })
+      }).pipe(Effect.orDie),
+    verify: (value) => expect((value as ReadonlyArray<unknown>).length).toBe(20),
+  },
+  {
     name: "session-context",
+    improves: true,
     run: () =>
       Effect.gen(function* () {
         const store = yield* SessionStore.Service
@@ -212,6 +253,7 @@ const scenarios = (): ReadonlyArray<Scenario<unknown>> => [
   },
   {
     name: "session-messages",
+    improves: true,
     run: () =>
       Effect.gen(function* () {
         const store = yield* SessionStore.Service
@@ -221,6 +263,7 @@ const scenarios = (): ReadonlyArray<Scenario<unknown>> => [
   },
   {
     name: "session-message",
+    improves: true,
     run: () =>
       Effect.gen(function* () {
         const store = yield* SessionStore.Service
@@ -230,12 +273,14 @@ const scenarios = (): ReadonlyArray<Scenario<unknown>> => [
   },
   {
     name: "session-search",
+    improves: true,
     run: () =>
       Effect.gen(function* () {
         const search = yield* SessionSearch.Service
         return yield* search.search({ projectID: Project.ID.global, limit: 20 })
       }).pipe(Effect.orDie),
-    verify: (value) => expect((value as { sessions?: ReadonlyArray<unknown> }).sessions?.length ?? 0).toBe(1),
+    verify: (value) =>
+      expect((value as { sessions?: ReadonlyArray<unknown> }).sessions?.length ?? 0).toBe(20),
   },
 ]
 
@@ -258,7 +303,12 @@ test(
     const beforeByName = new Map(before.map((result) => [result.scenario, result]))
     for (const result of after) {
       const baseline = beforeByName.get(result.scenario)!
-      // Every read must be at least 50% faster than the single-connection baseline.
+      if (!result.improves) {
+        // get/lastAssistantAfter stay on the writer because settlement reads inside a write transaction.
+        console.log(JSON.stringify({ scenario: result.scenario, decision: "writer", beforeMs: baseline.medianReadMs, afterMs: result.medianReadMs }))
+        continue
+      }
+      // Every moved read must be at least 50% faster than the single-connection baseline.
       expect(result.medianReadMs).toBeLessThanOrEqual(baseline.medianReadMs * 0.5)
     }
   },

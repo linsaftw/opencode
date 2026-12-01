@@ -55,6 +55,11 @@ export type MessagesInput = {
 }
 
 export interface Interface {
+  /**
+   * Reads the Session row on the primary connection. The settlement commit runs its lookups
+   * inside `Bus.publish`'s write transaction, so this read must see that transaction's writes;
+   * every other caller is a pure read but shares this single method.
+   */
   readonly get: (sessionID: Session.ID) => Effect.Effect<Session.Info | undefined>
   readonly list: (input?: ListInput) => Effect.Effect<Session.Info[]>
   readonly messages: (input: MessagesInput) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
@@ -63,6 +68,9 @@ export interface Interface {
    * The newest completed, error-free assistant message above the sequence
    * bound. Reads newest-first in pages so a long run of incomplete steps does
    * not decode the whole history.
+   *
+   * Runs on the primary connection: subagent settlement calls it from inside the terminal
+   * `Bus.publish` write transaction, where the read side must see that transaction's view.
    */
   readonly lastAssistantAfter: (input: {
     readonly sessionID: Session.ID
@@ -191,7 +199,7 @@ const layer = Layer.effect(
                 )!,
           )
         }
-        const query = db
+        const query = read
           .select()
           .from(SessionTable)
           .where(conditions.length > 0 ? and(...conditions) : undefined)
@@ -263,7 +271,7 @@ const layer = Layer.effect(
         return { sessionID: row.session_id, message: LiveToolMetadata.overlay(merged) }
       }),
       listSuspended: Effect.fn("SessionStore.listSuspended")(function* () {
-        return yield* db
+        return yield* read
           .select({ sessionID: SessionTable.id })
           .from(SessionTable)
           .where(isNotNull(SessionTable.time_suspended))
