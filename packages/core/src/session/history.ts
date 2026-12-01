@@ -1,4 +1,4 @@
-import { and, asc, desc, eq, getTableColumns, gte, inArray, lt, or, sql } from "drizzle-orm"
+import { and, asc, desc, eq, gte, inArray, lt, or, sql } from "drizzle-orm"
 import { Message } from "@opencode/ai/effect"
 import { Effect, Option, Schema } from "effect"
 import { produce } from "immer"
@@ -57,12 +57,7 @@ const replayable = (message: SessionMessage.Info, boundary: Boundary) =>
     message.model.id === boundary.id &&
     decodesWindow(message.native.messages))
 
-const latestCompactionQuery = (
-  db: DatabaseService,
-  sessionID: SessionSchema.ID,
-  boundary: Boundary,
-  before?: number,
-) =>
+const latestCompactionQuery = (db: DatabaseService, sessionID: SessionSchema.ID, boundary: Boundary, before?: number) =>
   db
     .select({ seq: SessionMessageTable.seq })
     .from(SessionMessageTable)
@@ -134,6 +129,33 @@ export const withParts = Effect.fnUntraced(function* (
   })
 })
 
+/**
+ * Raw `session_part.data` text for each assistant message, ordered by ordinal. Read as stored text so a cache hit can be
+ * validated against the same bytes without parsing, matching {@link withParts} for rows that miss.
+ */
+const partDataByMessage = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  messageIDs: ReadonlyArray<SessionMessage.ID>,
+) {
+  const parts = new Map<SessionMessage.ID, string[]>()
+  if (messageIDs.length === 0) return parts
+  for (const ids of DatabaseBatch.batches(messageIDs, 1)) {
+    const rows = yield* db
+      .select({ message_id: SessionPartTable.message_id, data: sql<string>`${SessionPartTable.data}` })
+      .from(SessionPartTable)
+      .where(inArray(SessionPartTable.message_id, ids))
+      .orderBy(asc(SessionPartTable.message_id), asc(SessionPartTable.ordinal))
+      .all()
+      .pipe(Effect.orDie)
+    for (const row of rows) {
+      const list = parts.get(row.message_id)
+      if (list) list.push(row.data)
+      else parts.set(row.message_id, [row.data])
+    }
+  }
+  return parts
+})
+
 // Every stored message row decodes through here, so rows written in older shapes are upgraded in one place.
 const rowInput = (row: typeof SessionMessageTable.$inferSelect) => ({
   ...SessionLegacy.message(row.type, row.data),
@@ -169,7 +191,10 @@ const decodeStoredRow = (
 const decodedMessageRows = new WeakMap<object, Map<string, SessionMessage.Info>>()
 const decodedMessageRowsLimit = 1024
 
-const decodeRowCached = Effect.fnUntraced(function* (db: DatabaseService, row: typeof SessionMessageTable.$inferSelect) {
+const decodeRowCached = Effect.fnUntraced(function* (
+  db: DatabaseService,
+  row: typeof SessionMessageTable.$inferSelect,
+) {
   // Rows carrying media refs depend on blob bytes and are never cached. Plain user rows are
   // written once; a content-keyed entry only avoids re-running schema decode.
   if ("files" in row.data || "content" in row.data) return yield* decodeMessageRow(row)
@@ -265,8 +290,16 @@ const messageEntries = Effect.fnUntraced(function* (
   // The latest compaction is resolved inside the same statement: rows start at it, and `compaction` carries its seq
   // (null when there is none). A compaction row is itself in the result, so `rows[0]` is non-empty iff one exists.
   const latest = latestCompactionQuery(db, sessionID, boundary, before)
+  // `data` is read as stored text so a cache hit compares bytes instead of re-parsing and re-serializing the row.
   const rows = yield* db
-    .select({ ...getTableColumns(SessionMessageTable), compaction: sql<number | null>`(${latest})` })
+    .select({
+      id: SessionMessageTable.id,
+      session_id: SessionMessageTable.session_id,
+      type: SessionMessageTable.type,
+      seq: SessionMessageTable.seq,
+      data: sql<string>`${SessionMessageTable.data}`,
+      compaction: sql<number | null>`(${latest})`,
+    })
     .from(SessionMessageTable)
     .where(
       and(
@@ -278,30 +311,64 @@ const messageEntries = Effect.fnUntraced(function* (
     .all()
     .pipe(Effect.orDie)
   const compaction = rows[0]?.compaction ?? undefined
-  // Keyed on the hydrated row (parts and inline media included), so a hit implies an identical decode.
-  const hydrated = yield* SessionBlob.hydrate(db, yield* withParts(db, rows))
+  // Parts are read as stored text too; assistant rows are the only ones with them (see `withParts`).
+  const partsByMessage = yield* partDataByMessage(
+    db,
+    rows.flatMap((row) => (row.type === "assistant" ? [row.id] : [])),
+  )
   const previous = decodedRows.get(sessionID)
   const next = new Map<string, DecodedRow>()
-  // Cache hits dominate a long session's reads; fold them in a plain loop so each hit does not allocate an Effect.
-  const decoded: Array<DecodedEntry> = []
-  for (const row of hydrated) {
-    const key = JSON.stringify([row.type, row.data])
+  // A row's stored text plus its part text is the whole content its decode depends on: blob bytes are immutable and
+  // keyed by hash, so a matching key means an identical cached decode, and only misses are parsed and hydrated.
+  const cacheKey = (row: (typeof rows)[number]) => {
+    const parts = partsByMessage.get(row.id)
+    return parts && parts.length > 0
+      ? `${row.type}\u0000${row.seq}\u0000${row.data}\u0000${parts.join("\u0000")}`
+      : `${row.type}\u0000${row.seq}\u0000${row.data}`
+  }
+  const decoded: Array<DecodedEntry | undefined> = new Array(rows.length)
+  const misses: Array<{
+    readonly index: number
+    readonly key: string
+    readonly row: typeof SessionMessageTable.$inferSelect
+  }> = []
+  for (const [index, row] of rows.entries()) {
+    const key = cacheKey(row)
     const hit = previous?.get(row.id)
     if (hit?.key === key) {
       next.set(row.id, hit)
-      decoded.push(hit.entry)
+      decoded[index] = hit.entry
       continue
     }
-    const entry = { seq: row.seq, message: yield* decodeMessageRow(row) }
-    next.set(row.id, { key, entry })
-    decoded.push(entry)
+    const data = JSON.parse(row.data) as Record<string, unknown>
+    const parts = partsByMessage.get(row.id)
+    if (row.type === "assistant" && parts && parts.length > 0) {
+      const inline = "content" in data ? data.content : undefined
+      const parsedParts = parts.map((part) => JSON.parse(part))
+      data.content = Array.isArray(inline) ? [...parsedParts, ...inline] : parsedParts
+    }
+    misses.push({ index, key, row: { ...row, data } as unknown as typeof SessionMessageTable.$inferSelect })
+  }
+  if (misses.length > 0) {
+    const hydrated = yield* SessionBlob.hydrate(
+      db,
+      misses.map((miss) => miss.row),
+    )
+    for (const [offset, row] of hydrated.entries()) {
+      const { index, key } = misses[offset]!
+      const entry = { seq: row.seq, message: yield* decodeMessageRow(row) }
+      next.set(row.id, { key, entry })
+      decoded[index] = entry
+    }
   }
   rememberDecodedRows(sessionID, next)
+  // Every row is either a hit or a decoded miss, so the array is dense.
+  const complete = decoded as ReadonlyArray<DecodedEntry>
   // A window that cannot replay leaves nothing to start from, so read from the compaction before it.
-  const start = decoded[0]
+  const start = complete[0]
   if (compaction && start && !replayable(start.message, boundary))
     return yield* messageEntries(db, sessionID, boundary, compaction)
-  const entries = compaction ? yield* withRecentText(db, sessionID, decoded) : decoded
+  const entries = compaction ? yield* withRecentText(db, sessionID, complete) : complete
   // Re-expansion may cross a native checkpoint whose completion already advanced the instruction
   // epoch: the baseline supersedes the chronological updates before it. Forks seed their baseline
   // at sequence 0 but retain parent sequences, so the copied checkpoint still retires them.
@@ -467,7 +534,8 @@ const overlayAdapter = (byID: Map<SessionMessage.ID, SessionMessage.Info>): Adap
         if (!message) return
         const index = message.content.findLastIndex(
           (part) =>
-            part.type === match.type && (match.callID === undefined || (part.type === "tool" && part.id === match.callID)),
+            part.type === match.type &&
+            (match.callID === undefined || (part.type === "tool" && part.id === match.callID)),
         )
         if (index < 0) return
         byID.set(id, {

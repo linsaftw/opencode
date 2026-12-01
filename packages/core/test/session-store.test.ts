@@ -460,6 +460,54 @@ describe("SessionStore", () => {
     }).pipe(Effect.provide(partRows)),
   )
 
+  it.effect("invalidates the decode cache when a cached message or its parts change in place", () =>
+    Effect.gen(function* () {
+      const sessionID = Session.ID.make("ses_decode_cache")
+      yield* seedSessions([{ id: sessionID, updated: 0 }])
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const userID = SessionMessage.ID.make("msg_cache_user")
+      const assistantID = SessionMessage.ID.make("msg_cache_assistant")
+      yield* database.db
+        .insert(SessionMessageTable)
+        .values({
+          id: userID,
+          session_id: sessionID,
+          seq: 2,
+          type: "user",
+          time_created: 1,
+          time_updated: 1,
+          data: { text: "before", time: { created: 1 } },
+        })
+        .run()
+      yield* insertAssistant({ sessionID, id: assistantID, seq: 3, text: "first answer", completed: true })
+
+      const texts = (messages: ReadonlyArray<SessionMessage.Info>) =>
+        messages.map((message) =>
+          message.type === "user"
+            ? message.text
+            : message.type === "assistant"
+              ? message.content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("")
+              : message.type,
+        )
+
+      // Populate the cache, then change both a stored envelope and its part row in place.
+      expect(texts(yield* store.context(sessionID))).toEqual(["before", "first answer"])
+      yield* database.db
+        .update(SessionMessageTable)
+        .set({ data: { text: "after", time: { created: 1 } } })
+        .where(eq(SessionMessageTable.id, userID))
+        .run()
+      yield* database.db
+        .update(SessionPartTable)
+        .set({ data: SessionHistory.encodePart({ type: "text", text: "second answer" }) })
+        .where(eq(SessionPartTable.message_id, assistantID))
+        .run()
+
+      expect(texts(yield* store.context(sessionID))).toEqual(["after", "second answer"])
+    }).pipe(Effect.provide(partRows)),
+  )
+
   it.effect(
     "lastAssistantAfter returns the newest completed error-free assistant after the boundary with parts hydrated",
     () =>
