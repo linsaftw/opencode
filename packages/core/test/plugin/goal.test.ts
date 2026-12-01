@@ -443,7 +443,7 @@ describe("goal plugin", () => {
     }),
   )
 
-  it.live("pauses a goal set by an earlier server process instead of continuing it", () =>
+  it.live("adopts the boot of a goal set by an earlier server process and keeps driving it", () =>
     Effect.gen(function* () {
       const session = yield* project()
       const sessions = yield* Session.Service
@@ -462,11 +462,10 @@ describe("goal plugin", () => {
       yield* sessions.prompt({ sessionID: session.id, text: "Server came back" })
       yield* sessions.wait(session.id)
 
-      expect(verdicts.asked()).toBe(0)
-      expect(yield* goal(session.id)).toMatchObject({
-        status: "paused",
-        reason: "The server restarted while the goal was active",
-      })
+      // The restart neither pauses the goal nor keeps its stale boot.
+      expect(verdicts.asked()).toBe(2)
+      expect(yield* goal(session.id)).toMatchObject({ status: "complete", reason: "Out of script." })
+      expect((yield* goal(session.id))?.boot).not.toBe("an-earlier-process")
     }),
   )
 

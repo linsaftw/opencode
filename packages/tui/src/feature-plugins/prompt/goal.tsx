@@ -15,6 +15,16 @@ import { getScrollAcceleration } from "../../util/scroll"
  */
 export function createGoal(context: Plugin.Context, sessionID: Accessor<string | undefined>) {
   const [goal, setGoal] = createSignal<Goal.State>()
+  // A pause is never silent: when an active goal turns paused, surface its reason without waiting for the dialog.
+  const apply = (next: Goal.State | undefined) => {
+    if (next?.status === "paused" && goal()?.status === "active")
+      context.ui.toast.show({
+        title: "Goal paused",
+        message: next.reason ?? "The goal paused without a reason.",
+        variant: "warning",
+      })
+    setGoal(next)
+  }
   const rpc = context.client.rpc(Goal.Definition)
   // A change that arrives while a fetch is in flight is newer than its reply, so each change or fetch takes a turn.
   const turn = { value: 0 }
@@ -24,7 +34,7 @@ export function createGoal(context: Plugin.Context, sessionID: Accessor<string |
     // A server without the goal plugin answers with an error, and the Session shows no goal.
     void rpc.get({ sessionID: id }, directory ? { location: { directory } } : undefined).then(
       (next) => {
-        if (current === turn.value && sessionID() === id) setGoal(next ?? undefined)
+        if (current === turn.value && sessionID() === id) apply(next ?? undefined)
       },
       () => undefined,
     )
@@ -33,7 +43,7 @@ export function createGoal(context: Plugin.Context, sessionID: Accessor<string |
     rpc.events.on("changed", (event) => {
       if (event.data.sessionID !== sessionID()) return
       turn.value++
-      setGoal(event.data.goal ?? undefined)
+      apply(event.data.goal ?? undefined)
     }),
   )
   onCleanup(

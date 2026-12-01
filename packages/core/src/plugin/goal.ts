@@ -144,8 +144,8 @@ export const Plugin = define({
     ) {
       const goal = yield* read(sessionID)
       if (goal?.status !== "active") return
-      if (goal.boot !== boot())
-        return yield* settle(sessionID, goal, "paused", "The server restarted while the goal was active")
+      // A server restart is not a decision to stop the goal; adopt the current boot and keep driving it.
+      if (goal.boot !== boot()) yield* write(sessionID, { ...goal, boot: boot() })
       // The Session's own running subagent, image, video or script wakes it with its notice, and the hook runs again then. A
       // grandchild reports to its own parent, so it would never wake this Session.
       if (
@@ -305,7 +305,7 @@ export const Plugin = define({
             return watch(sessionID).pipe(
               Effect.catchCause((cause) => Effect.logWarning("failed to watch a waiting goal", { sessionID, cause })),
             )
-          // Shutdown keeps the goal active; the next process sees the boot change and pauses it.
+          // Shutdown keeps the goal active; the next process adopts its current boot and keeps driving it.
           if (event.type === "session.execution.interrupted" && event.data.reason !== "user") return Effect.void
           const reason =
             event.type === "session.execution.failed"
@@ -320,10 +320,8 @@ export const Plugin = define({
         Effect.forkScoped({ startImmediately: true }),
       )
 
-    // A goal an earlier process left active would show as running while nothing drives it, unless something wakes the
-    // Session, so pause those now; the boot check in the hook covers any that wake first. Goals of Sessions deleted
-    // while no instance listened are dropped. This assumes one server process per database: a second one would pause
-    // the first one's live goals.
+    // A goal an earlier process left active keeps running after a restart: adopt the current boot instead of pausing it.
+    // Goals of Sessions deleted while no instance listened are dropped. This assumes one server process per database.
     yield* Effect.gen(function* () {
       const stored = yield* KV.scanAll(ctx.storage, PREFIX, 100)
       yield* Effect.forEach(
@@ -336,7 +334,7 @@ export const Plugin = define({
             if (Option.isNone(session)) return yield* ctx.storage.remove(entry.key)
             const goal = Option.getOrUndefined(decodeState(entry.value))
             if (goal?.status !== "active" || goal.boot === boot()) return
-            yield* settle(session.value.id, goal, "paused", "The server restarted while the goal was active")
+            yield* write(session.value.id, { ...goal, boot: boot() })
           }),
         { discard: true },
       )

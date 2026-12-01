@@ -287,39 +287,36 @@ describe("MCP lifecycle races", () => {
 })
 
 describe("MCP startup", () => {
-  it.effect("lets a model call wait for a server still connecting, within its startup window", () =>
+  it.effect("returns from a flush while a server is still connecting, then lists its tools once it settles", () =>
     Effect.gen(function* () {
       const server = yield* serve({ era: "modern" })
       const gate = yield* hold(server, handshake)
       const place = yield* (yield* world).open({ servers: { fixture: remote(server.url, { codemode: false }) } })
       yield* gate.started
       const flush = yield* place.mcpTool.flush.pipe(Effect.forkChild({ startImmediately: true }))
-      yield* Effect.promise(() => Bun.sleep(10))
-      expect(flush.pollUnsafe()).toBeUndefined()
-      yield* gate.release
       yield* Fiber.join(flush)
+      // The initial registration is in the catalog; the server's own tools are not there yet.
+      expect((yield* place.tools.list()).map((tool) => tool.id)).not.toContain("fixture_echo")
+      yield* gate.release
+      yield* place.settled("fixture")
+      yield* TestClock.adjust("200 millis")
       expect((yield* place.tools.list()).map((tool) => tool.id)).toContain("fixture_echo")
     }),
   )
 
-  it.effect("stops waiting for a server once its startup window ends", () =>
+  it.effect("never holds a flush for a pending server, though awaitStartup still ignores failed registrations", () =>
     Effect.gen(function* () {
       const server = yield* serve({ era: "modern" })
       const gate = yield* hold(server, handshake)
       const place = yield* (yield* world).open({ servers: { fixture: remote(server.url) } })
       yield* gate.started
-      const flush = yield* place.mcpTool.flush.pipe(Effect.forkChild({ startImmediately: true }))
-      yield* TestClock.adjust("1999 millis")
-      expect(flush.pollUnsafe()).toBeUndefined()
-      yield* TestClock.adjust("1 millis")
-      yield* Fiber.join(flush)
-      // Past its window, a server still pending holds nothing up.
+      yield* place.mcpTool.flush
       yield* place.mcpTool.flush
       expect(yield* place.status("fixture")).toEqual({ status: "pending" })
       // Closing the Location waits for the held handshake.
       yield* gate.release
 
-      // Nor does a server whose registration failed.
+      // A failed registration still does not hold a direct awaitStartup call.
       const failing = yield* (yield* world).open({
         integration: integration(() => Effect.die("integration unavailable")),
       })

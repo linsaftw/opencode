@@ -26,8 +26,8 @@ export const name = (server: string, tool: string) =>
 
 export interface Interface {
   /**
-   * Wait for the initial MCP tool registration, give servers still connecting a bounded chance to
-   * finish, then bring the registry up to date without waiting for the debounced reload.
+   * Wait for the initial MCP tool registration, then bring the registry up to date without waiting
+   * for servers still connecting or the debounced reload.
    */
   readonly flush: Effect.Effect<void>
 }
@@ -142,7 +142,6 @@ export const layer = Layer.effect(
     return Service.of({
       flush: Effect.gen(function* () {
         yield* Fiber.await(initial)
-        yield* mcp.awaitStartup()
         // Each catalog refresh creates new tool objects, so identity shows whether the registry is behind.
         const current = yield* mcp.tools()
         if (current.length !== discovered.length || current.some((tool, index) => tool !== discovered[index]))

@@ -1335,19 +1335,30 @@ export function Prompt(props: PromptProps) {
     }
 
     const target = sessionID
+    // A service handoff can close the socket in flight; the same switch is safe to retry once.
+    const retryTransport = async <T,>(run: () => Promise<T>) => {
+      try {
+        return await run()
+      } catch (error) {
+        if (!/ECONNRESET|ECONNREFUSED|EPIPE|socket connection was closed|fetch failed|Transport:/i.test(errorMessage(error)))
+          throw error
+        await new Promise((resolve) => setTimeout(resolve, 250))
+        return await run()
+      }
+    }
     const prepareAgent = async () => {
       if (!session) {
         await data.session.sync(target)
         session = data.session.get(target)
       }
       if (session?.agent !== agent.id) {
-        await client.api.session.switchAgent({ sessionID: target, agent: agent.id })
+        await retryTransport(() => client.api.session.switchAgent({ sessionID: target, agent: agent.id }))
       }
     }
     const commitModel = () => {
       const model = { providerID: selection.providerID, id: selection.modelID, variant }
       const cancelCommit = local.model.trackSessionCommit(target, model, agent.id)
-      return client.api.session.switchModel({ sessionID: target, model }).catch((error) => {
+      return retryTransport(() => client.api.session.switchModel({ sessionID: target, model })).catch((error) => {
         cancelCommit()
         throw new Error(`Failed to switch model: ${errorMessage(error)}`, { cause: error })
       })

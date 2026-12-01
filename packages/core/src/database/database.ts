@@ -43,7 +43,7 @@ const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, legacyCredentia
       if (supportsTuningPragmas && !durableObject) {
         yield* db.run("PRAGMA journal_mode = WAL")
         yield* db.run("PRAGMA synchronous = NORMAL")
-        yield* db.run("PRAGMA busy_timeout = 5000")
+        yield* db.run("PRAGMA busy_timeout = 15000")
         yield* db.run("PRAGMA cache_size = -64000")
       }
       // Durable Object SQLite always enforces foreign keys and rejects the pragma.

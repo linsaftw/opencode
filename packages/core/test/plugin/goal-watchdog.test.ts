@@ -112,7 +112,7 @@ const run = Effect.fnUntraced(function* (seed?: Goal.State) {
 })
 
 describe("goal plugin waiting", () => {
-  it.effect("pauses a goal an earlier server process left active when the plugin starts", () =>
+  it.effect("adopts the boot of a goal an earlier server process left active when the plugin starts", () =>
     Effect.gen(function* () {
       const plugin = yield* run({
         id: "goal-earlier",
@@ -124,10 +124,8 @@ describe("goal plugin waiting", () => {
         updatedAt: 0,
       })
 
-      expect(plugin.goal()).toMatchObject({
-        status: "paused",
-        reason: "The server restarted while the goal was active",
-      })
+      expect(plugin.goal()).toMatchObject({ status: "active", objective: "Ship the release" })
+      expect(plugin.goal()?.boot).not.toBe("an-earlier-process")
     }),
   )
 

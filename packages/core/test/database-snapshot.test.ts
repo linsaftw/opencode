@@ -48,7 +48,7 @@ describe("TestDatabase", () => {
       const expected = yield* read.pipe(Effect.provide(migrated))
       expect(expected).toEqual({
         foreign_keys: 1,
-        busy_timeout: 5000,
+        busy_timeout: 15000,
         journal_mode: "memory",
         synchronous: 1,
         cache_size: -64000,
