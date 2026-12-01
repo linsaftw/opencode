@@ -187,7 +187,14 @@ const listSessions = Effect.fnUntraced(function* (
     subagents: input.sessionID ? true : (input.subagents ?? false),
   })
   const rows = yield* db
-    .select()
+    .select({
+      id: SessionTable.id,
+      title: SessionTable.title,
+      directory: SessionTable.directory,
+      time_created: SessionTable.time_created,
+      time_updated: SessionTable.time_updated,
+      parent_id: SessionTable.parent_id,
+    })
     .from(SessionTable)
     .where(conditions.length > 0 ? and(...conditions) : undefined)
     .orderBy(desc(SessionTable.time_updated), desc(SessionTable.id))
@@ -533,7 +540,12 @@ function extractIndexedText(message: SessionMessage.MediaInfo) {
   return ""
 }
 
-function toSummary(row: typeof SessionTable.$inferSelect): SessionSummary {
+function toSummary(
+  row: Pick<
+    typeof SessionTable.$inferSelect,
+    "id" | "title" | "directory" | "time_created" | "time_updated" | "parent_id"
+  >,
+): SessionSummary {
   const summary: {
     sessionID: Session.ID
     title: string
