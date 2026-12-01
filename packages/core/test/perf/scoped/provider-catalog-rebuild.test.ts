@@ -7,6 +7,7 @@ import { Integration } from "@opencode/core/integration"
 import { Location } from "@opencode/core/location"
 import { Project } from "@opencode/core/project"
 import { Provider } from "@opencode/core/provider"
+import { State } from "@opencode/core/state"
 import { AbsolutePath } from "@opencode/core/schema"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Model } from "@opencode/schema/model"
@@ -112,9 +113,11 @@ it.live(
           Effect.gen(function* () {
             // Plugins memoize their definitions, so the same arrays are replayed across rebuilds.
             const defs = definitions(round)
-            yield* Effect.forEach(defs, (definition) => providers.transform((editor) => editor.add(definition)), {
-              discard: true,
-            })
+            yield* State.batch(
+              Effect.forEach(defs, (definition) => providers.transform((editor) => editor.add(definition)), {
+                discard: true,
+              }),
+            )
             return yield* providers.snapshot()
           }).pipe(Effect.scoped),
         verify: (snapshot) => expect(snapshot.records.size).toBe(providerCount),
@@ -122,9 +125,11 @@ it.live(
 
       // Keep these registrations alive for the read scenarios; the test body owns their scope.
       const seeded = definitions(0)
-      yield* Effect.forEach(seeded, (definition) => providers.transform((editor) => editor.add(definition)), {
-        discard: true,
-      })
+      yield* State.batch(
+        Effect.forEach(seeded, (definition) => providers.transform((editor) => editor.add(definition)), {
+          discard: true,
+        }),
+      )
 
       const reads = yield* measure("model-resolution-reads", {
         iterations: 25,
