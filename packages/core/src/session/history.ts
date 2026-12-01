@@ -1,7 +1,9 @@
 import { and, asc, desc, eq, getTableColumns, gte, inArray, lt, or, sql } from "drizzle-orm"
 import { Message } from "@opencode/ai/effect"
 import { Effect, Option, Schema } from "effect"
+import type { Event } from "@opencode/schema/event"
 import type { Model } from "@opencode/schema/model"
+import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionLegacy } from "@opencode/schema/session-legacy"
 import { Database } from "../database/database.js"
 import { DatabaseBatch } from "../database/batch.js"
@@ -321,6 +323,62 @@ const withRecentText = Effect.fnUntraced(function* (
   const recent = kept.map(SessionRecentText.messageToText).filter(Boolean).join("\n\n")
   return [{ ...first, message: { ...compaction, metadata: { ...compaction.metadata, recent } } }, ...entries.slice(1)]
 })
+
+/**
+ * Read-your-writes overlay for the session write buffer. A reader racing a buffered flush
+ * sees the same streamed content it would after the flush: text and reasoning deltas are
+ * folded onto the last matching part of their assistant message. Durable ended events
+ * replace these parts once committed, so the overlay only has to cover the gap.
+ */
+export const overlayBufferedDeltas = (
+  messages: ReadonlyArray<SessionMessage.Info>,
+  buffered: ReadonlyArray<Event.Payload>,
+): ReadonlyArray<SessionMessage.Info> => {
+  if (buffered.length === 0) return messages
+  const pending = new Map<SessionMessage.ID, { text: string; reasoning: string }>()
+  for (const event of buffered) {
+    if (event.type === SessionEvent.Text.Delta.type) {
+      const data = event.data as Event.Payload<typeof SessionEvent.Text.Delta>["data"]
+      const entry = pending.get(data.assistantMessageID) ?? { text: "", reasoning: "" }
+      entry.text += data.delta
+      pending.set(data.assistantMessageID, entry)
+    } else if (event.type === SessionEvent.Reasoning.Delta.type) {
+      const data = event.data as Event.Payload<typeof SessionEvent.Reasoning.Delta>["data"]
+      const entry = pending.get(data.assistantMessageID) ?? { text: "", reasoning: "" }
+      entry.reasoning += data.delta
+      pending.set(data.assistantMessageID, entry)
+    }
+  }
+  if (pending.size === 0) return messages
+  return messages.map((message) => {
+    if (message.type !== "assistant") return message
+    const delta = pending.get(message.id)
+    if (!delta) return message
+    const withText = appendToLastPart(message.content, "text", delta.text)
+    return { ...message, content: appendToLastPart(withText, "reasoning", delta.reasoning) }
+  })
+}
+
+const appendToLastPart = (
+  content: ReadonlyArray<SessionMessage.AssistantContent>,
+  type: "text" | "reasoning",
+  text: string,
+): ReadonlyArray<SessionMessage.AssistantContent> => {
+  if (!text) return content
+  let index = -1
+  for (let cursor = content.length - 1; cursor >= 0; cursor--)
+    if (content[cursor].type === type) {
+      index = cursor
+      break
+    }
+  if (index === -1) return content
+  return content.map((part, cursor) => {
+    if (cursor !== index) return part
+    if (part.type === "text" && type === "text") return { ...part, text: part.text + text }
+    if (part.type === "reasoning" && type === "reasoning") return { ...part, text: part.text + text }
+    return part
+  })
+}
 
 export const load = Effect.fn("SessionHistory.load")(function* (
   db: DatabaseService,

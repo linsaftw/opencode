@@ -16,6 +16,7 @@ import { SessionEvent } from "@opencode/schema/session-event"
 import { SessionLegacy } from "@opencode/schema/session-legacy"
 import type { SessionID } from "@opencode/schema/session-id"
 import { AbsolutePath } from "@opencode/schema/schema"
+import { SessionWriteBuffer } from "./session/write-buffer.js"
 
 export type Subscriber<D extends Event.Definition = Event.Definition> = (event: Event.Payload<D>) => Effect.Effect<void>
 export type Unsubscribe = Effect.Effect<void>
@@ -192,6 +193,11 @@ export interface Interface {
   ) => Effect.Effect<void>
   readonly remove: (aggregateID: string) => Effect.Effect<void>
   readonly claim: (aggregateID: string, ownerID: string) => Effect.Effect<void>
+  /**
+   * Internal memory-first buffer for ephemeral stream fragments. Durable lifecycle
+   * events still go through `publish` directly.
+   */
+  readonly buffer: SessionWriteBuffer.Interface
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Bus") {}
@@ -572,6 +578,165 @@ export function configured(options?: Options) {
             } as Event.Payload
           })
 
+        /**
+         * Internal batched commit used by the session write buffer. Ephemeral events are only
+         * notified. Durable events are committed atomically per aggregate under its lock and one
+         * immediate transaction, rebasing against the latest durable sequence and skipping ids
+         * that another flush already persisted.
+         */
+        const commitBatch = (inputs: readonly SessionWriteBuffer.BatchItem[]) =>
+          Effect.gen(function* () {
+            if (inputs.length === 0) return [] as Event.Payload[]
+            const serviceLocation = Option.getOrUndefined(yield* Effect.serviceOption(Location.Service))
+            const payloads = inputs.map((input): Event.Payload => {
+              const location =
+                input.location ??
+                (serviceLocation
+                  ? { directory: serviceLocation.directory, workspaceID: serviceLocation.workspaceID }
+                  : undefined)
+              return {
+                id: input.id,
+                created: input.created,
+                type: input.definition.type,
+                ...(input.metadata ? { metadata: input.metadata } : {}),
+                ...(location ? { location } : {}),
+                data: input.data,
+              } as Event.Payload
+            })
+            const groups = new Map<
+              string,
+              Array<{
+                readonly index: number
+                readonly input: SessionWriteBuffer.BatchItem
+                readonly payload: Event.Payload
+                readonly definition: Event.DurableDefinition
+              }>
+            >()
+            for (const [index, input] of inputs.entries()) {
+              const durable = input.definition.durable
+              if (!durable) continue
+              const aggregateID = yield* requireAggregateID(input.definition.type, durable.aggregate, input.data)
+              const list = groups.get(aggregateID) ?? []
+              list.push({
+                index,
+                input,
+                payload: payloads[index],
+                definition: input.definition as Event.DurableDefinition,
+              })
+              groups.set(aggregateID, list)
+            }
+            const aggregateIDs = Array.from(groups.keys()).sort()
+            const committed = new Map<number, Event.Payload>()
+            const byID = new Map<Event.ID, Event.Payload>()
+            if (aggregateIDs.length > 0) {
+              const run = Effect.gen(function* () {
+                const rows = new Array<typeof EventTable.$inferInsert>()
+                yield* db
+                  .transaction(
+                    () =>
+                      Effect.gen(function* () {
+                        for (const aggregateID of aggregateIDs) {
+                          const group = groups.get(aggregateID)!
+                          const row = yield* db
+                            .select({ seq: EventSequenceTable.seq })
+                            .from(EventSequenceTable)
+                            .where(eq(EventSequenceTable.aggregate_id, aggregateID))
+                            .get()
+                            .pipe(Effect.orDie)
+                          let seq = row?.seq ?? -1
+                          for (const entry of group) {
+                            const version = entry.definition.durable.version
+                            const existing = byID.get(entry.payload.id)
+                            if (existing) {
+                              committed.set(entry.index, existing)
+                              continue
+                            }
+                            if (persist) {
+                              const stored = yield* db
+                                .select({ aggregateID: EventTable.aggregate_id, seq: EventTable.seq })
+                                .from(EventTable)
+                                .where(eq(EventTable.id, entry.payload.id))
+                                .get()
+                                .pipe(Effect.orDie)
+                              if (stored) {
+                                const duplicate = {
+                                  ...entry.payload,
+                                  durable: envelope(stored.aggregateID, stored.seq, version),
+                                } as Event.Payload
+                                byID.set(entry.payload.id, duplicate)
+                                committed.set(entry.index, duplicate)
+                                continue
+                              }
+                            }
+                            seq++
+                            const event = {
+                              ...entry.payload,
+                              durable: envelope(aggregateID, seq, version),
+                            } as Event.Payload
+                            for (const projector of projectors.get(
+                              versionedType(entry.definition.type, version),
+                            ) ?? [])
+                              yield* projector(event)
+                            if (entry.input.commit) yield* entry.input.commit(seq)
+                            if (persist)
+                              rows.push({
+                                id: event.id,
+                                aggregate_id: aggregateID,
+                                seq,
+                                created: event.created,
+                                type: versionedType(entry.definition.type, version),
+                                data: Schema.encodeUnknownSync(entry.definition.data)(entry.input.data) as Record<
+                                  string,
+                                  unknown
+                                >,
+                              })
+                            committed.set(entry.index, event)
+                            byID.set(event.id, event)
+                          }
+                          if (seq > (row?.seq ?? -1))
+                            yield* db
+                              .insert(EventSequenceTable)
+                              .values([{ aggregate_id: aggregateID, seq }])
+                              .onConflictDoUpdate({
+                                target: EventSequenceTable.aggregate_id,
+                                set: { seq },
+                              })
+                              .run()
+                              .pipe(Effect.orDie)
+                        }
+                        if (persist && rows.length > 0)
+                          yield* db.insert(EventTable).values(rows).run().pipe(Effect.orDie)
+                      }),
+                    { behavior: "immediate" },
+                  )
+                  .pipe(Effect.catchIf(isSqlError, Effect.die))
+              })
+              let locked = Effect.uninterruptible(run)
+              for (const aggregateID of aggregateIDs.toReversed())
+                locked = durableLocks.withLock(aggregateID)(locked)
+              yield* locked
+            }
+            const events = inputs.map((input, index) => committed.get(index) ?? payloads[index])
+            const route = yield* prepareRoutes(events)
+            route()
+            yield* Effect.forEach(
+              aggregateIDs,
+              (aggregateID) =>
+                Effect.forEach(
+                  pubsub.durable.get(aggregateID) ?? [],
+                  (wake) => PubSub.publish(wake, undefined),
+                  { discard: true },
+                ),
+              { discard: true },
+            )
+            yield* Effect.forEach(
+              events,
+              (event, index) => notify(event, Boolean(inputs[index].definition.durable)),
+              { discard: true },
+            )
+            return events
+          })
+
         function publish<D extends Event.Definition, E = never>(
           definition: D,
           data: Event.Data<D>,
@@ -941,6 +1106,8 @@ export function configured(options?: Options) {
             projectors.set(key, list)
           })
 
+        const buffer = yield* SessionWriteBuffer.make({ commit: commitBatch })
+
         return Service.of({
           publish,
           publishAll,
@@ -951,6 +1118,7 @@ export function configured(options?: Options) {
           replay,
           remove,
           claim,
+          buffer,
         })
       }),
     ),

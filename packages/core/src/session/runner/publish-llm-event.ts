@@ -15,6 +15,7 @@ import { SessionError } from "@opencode/schema/session-error"
 import { Money } from "@opencode/schema/money"
 import { contentFilterError } from "../to-session-error.js"
 import type { Tool } from "../../tool.js"
+import type { Location } from "@opencode/schema/location"
 import { LiveToolMetadata } from "./live-tool-metadata.js"
 import { stringify } from "../../tool/runtime.js"
 
@@ -27,6 +28,8 @@ type Input = {
   readonly pendingSnapshot?: Effect.Effect<Snapshot.ID | undefined>
   readonly started: number
   readonly assistantMessageID: SessionMessage.ID
+  /** Captured once so buffered fragments keep the producer's Location. */
+  readonly location?: Location.Ref
 }
 
 const asRecord = (value: unknown): Record<string, unknown> => (isRecord(value) ? value : { value })
@@ -103,8 +106,14 @@ const hostedContent = (result: ToolResultValue): NonEmptyContent => {
  * order: each publishing fiber is sequential, so per-source order holds by construction,
  * and consumers fold by id/ordinal rather than global position.
  */
-export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, input: Input) => {
+export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish"> & {
+  readonly buffer?: Bus.Interface["buffer"]
+}, input: Input) => {
+  const buffer = bus.buffer
+  // Flushing buffered fragments before a durable boundary keeps the live order intact.
+  const sync = () => (buffer ? buffer.barrier(input.sessionID) : Effect.void)
   const deltaBatchInterval = 100
+  let progressIndex = 0
   type ToolState = {
     readonly name: string
     called: boolean
@@ -193,6 +202,8 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       // New chunks can arrive while the timer is publishing this batch.
       current.pending = ""
       yield* delta(id, value, current.ordinal)
+      // The batch is buffered; wait for the writer so this tick's promise of a live delta holds.
+      yield* sync()
       return undefined
     }, Effect.uninterruptible)
     const append = Effect.fnUntraced(function* (id: string, value: string, native?: SessionMessage.Native) {
@@ -224,6 +235,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
       if (!current) return yield* Effect.die(new Error(`${name} end before start: ${id}`))
       if (current.timer) yield* Fiber.interrupt(current.timer)
       yield* publishDelta(id)
+      yield* sync()
       yield* ended(
         id,
         value ?? current.values.join(""),
@@ -246,8 +258,9 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     return { start, append, end, flush, publishPending, has: (id: string) => chunks.has(id) }
   }
 
-  const contentFragments = (name: string, events: typeof SessionEvent.Text | typeof SessionEvent.Reasoning) =>
-    fragments(
+  const contentFragments = (name: string, events: typeof SessionEvent.Text | typeof SessionEvent.Reasoning) => {
+    let deltaIndex = 0
+    return fragments(
       name,
       (_id, value, ordinal, native) =>
         Effect.gen(function* () {
@@ -261,15 +274,18 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
         }),
       (_id, value, ordinal) =>
         Effect.gen(function* () {
-          yield* bus.publish(events.Delta, {
-            sessionID: input.sessionID,
-            assistantMessageID: yield* currentAssistantMessageID(),
-            ordinal,
-            delta: value,
-          })
+          const assistantMessageID = yield* currentAssistantMessageID()
+          const data = { sessionID: input.sessionID, assistantMessageID, ordinal, delta: value }
+          if (buffer)
+            yield* buffer.append(input.sessionID, events.Delta, data, {
+              key: `${events.Delta.type}:${assistantMessageID}:${ordinal}:${deltaIndex++}`,
+              ...(input.location ? { location: input.location } : {}),
+            })
+          else yield* bus.publish(events.Delta, data)
         }),
       true,
     )
+  }
   const text = contentFragments("text", SessionEvent.Text)
   const reasoning = contentFragments("reasoning", SessionEvent.Reasoning)
   const toolInput = fragments("tool input", (id, value) =>
@@ -292,6 +308,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
   const publishPendingDeltas = Effect.fnUntraced(function* () {
     yield* text.publishPending()
     yield* reasoning.publishPending()
+    yield* sync()
   })
 
   const flushFragments = Effect.fnUntraced(function* () {
@@ -370,6 +387,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     if (!tool || tool.settled) return false
     tool.settled = true
     LiveToolMetadata.clear(assistantMessageID, id)
+    yield* sync()
     yield* bus.publish(SessionEvent.Tool.Failed, {
       sessionID: input.sessionID,
       assistantMessageID,
@@ -567,12 +585,13 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     if (!tool?.called || tool.settled) return yield* Effect.die(new Error(`Tool progress outside running call: ${id}`))
     tool.progress = update
     LiveToolMetadata.set(assistantMessageID, id, update)
-    yield* bus.publish(SessionEvent.Tool.Progress, {
-      sessionID: input.sessionID,
-      assistantMessageID,
-      id,
-      metadata: update,
-    })
+    const data = { sessionID: input.sessionID, assistantMessageID, id, metadata: update }
+    if (buffer)
+      yield* buffer.append(input.sessionID, SessionEvent.Tool.Progress, data, {
+        key: `${SessionEvent.Tool.Progress.type}:${assistantMessageID}:${id}:${progressIndex++}`,
+        ...(input.location ? { location: input.location } : {}),
+      })
+    else yield* bus.publish(SessionEvent.Tool.Progress, data)
   })
 
   /** Publishes one canonical terminal event for a locally executed tool call. */
@@ -586,6 +605,7 @@ export const createLLMEventPublisher = (bus: Pick<Bus.Interface, "publish">, inp
     LiveToolMetadata.clear(assistantMessageID, id)
     const content = result.content
     if (!isReadonlyArrayNonEmpty(content)) return yield* Effect.die(new Error(`Tool execution has no content: ${id}`))
+    yield* sync()
     yield* bus.publish(SessionEvent.Tool.Success, {
       sessionID: input.sessionID,
       assistantMessageID,
