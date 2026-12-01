@@ -895,7 +895,7 @@ describe("V1Migration database workflow", () => {
         return yield* effect.pipe(
           Effect.provide(
             AppNodeBuilder.build(LayerNode.group([Project.node, Database.node, FSUtil.node]), [
-              Database.node.replace(Layer.succeed(Database.Service, { db })),
+              Database.node.replace(Layer.succeed(Database.Service, { db, read: db })),
             ]),
           ),
         )

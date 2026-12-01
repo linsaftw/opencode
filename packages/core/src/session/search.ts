@@ -152,12 +152,12 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Se
 export const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const db = (yield* Database.Service).db
+    const { db, read: readDb } = yield* Database.Service
 
     const search = Effect.fn("SessionSearch.search")(function* (input: SearchInput = {}) {
       const query = input.query?.trim()
-      if (!query) return yield* listSessions(db, input)
-      return yield* searchSessions(db, { ...input, query })
+      if (!query) return yield* listSessions(readDb, input)
+      return yield* searchSessions(readDb, { ...input, query })
     })
 
     const read = Effect.fn("SessionSearch.read")(function* (input: ReadInput) {

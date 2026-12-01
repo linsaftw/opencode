@@ -106,7 +106,7 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/Se
 const layer = Layer.effect(
   Service,
   Effect.gen(function* () {
-    const { db } = yield* Database.Service
+    const { db, read } = yield* Database.Service
     // Reads fold buffered stream fragments before they reach the bus, so a reader racing
     // the buffer sees the content it would after the flush. Durable rows stay authoritative.
     const bus = yield* Bus.Service
@@ -123,7 +123,7 @@ const layer = Layer.effect(
       const requestedOrder = input.order ?? "desc"
       const order = direction === "previous" ? (requestedOrder === "asc" ? "desc" : "asc") : requestedOrder
       const anchor = input.cursor
-        ? yield* db
+        ? yield* read
             .select({ seq: SessionMessageTable.seq })
             .from(SessionMessageTable)
             .where(
@@ -138,7 +138,7 @@ const layer = Layer.effect(
           ? gt(SessionMessageTable.seq, anchor.seq)
           : lt(SessionMessageTable.seq, anchor.seq)
         : undefined
-      const query = db
+      const query = read
         .select()
         .from(SessionMessageTable)
         .where(
@@ -154,7 +154,7 @@ const layer = Layer.effect(
     })
 
     const messageRow = (messageID: SessionMessage.ID) =>
-      db.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID)).get().pipe(Effect.orDie)
+      read.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID)).get().pipe(Effect.orDie)
 
     return Service.of({
       get: Effect.fnUntraced(function* (sessionID) {
@@ -206,16 +206,16 @@ const layer = Layer.effect(
       }),
       messages: Effect.fn("SessionStore.messages")(function* (input) {
         yield* flushDurable(input.sessionID)
-        const messages = yield* SessionHistory.decodeMessageRows(db, yield* messageRows(input))
+        const messages = yield* SessionHistory.decodeMessageRows(read, yield* messageRows(input))
         return LiveToolMetadata.overlayAll(withBuffered(input.sessionID, messages))
       }),
       messagesWithRefs: Effect.fn("SessionStore.messagesWithRefs")(function* (input) {
         yield* flushDurable(input.sessionID)
-        const messages = yield* SessionHistory.decodeMessageRowsWithRefs(db, yield* messageRows(input))
+        const messages = yield* SessionHistory.decodeMessageRowsWithRefs(read, yield* messageRows(input))
         return LiveToolMetadata.overlayAll(withBuffered(input.sessionID, messages))
       }),
       context: Effect.fn("SessionStore.context")((sessionID) =>
-        SessionHistory.load(db, sessionID, "latest").pipe(
+        SessionHistory.load(read, sessionID, "latest").pipe(
           Effect.map((messages) => [...withBuffered(sessionID, messages)]),
         ),
       ),
@@ -249,7 +249,7 @@ const layer = Layer.effect(
       message: Effect.fn("SessionStore.message")(function* (messageID) {
         const row = yield* messageRow(messageID)
         if (!row) return undefined
-        const [message] = yield* SessionHistory.decodeMessageRows(db, [row]).pipe(Effect.orDie)
+        const [message] = yield* SessionHistory.decodeMessageRows(read, [row]).pipe(Effect.orDie)
         if (!message) return undefined
         const [merged] = withBuffered(row.session_id, [message])
         return { sessionID: row.session_id, message: LiveToolMetadata.overlay(merged) }
@@ -257,7 +257,7 @@ const layer = Layer.effect(
       messageWithRefs: Effect.fn("SessionStore.messageWithRefs")(function* (messageID) {
         const row = yield* messageRow(messageID)
         if (!row) return undefined
-        const [message] = yield* SessionHistory.decodeMessageRowsWithRefs(db, [row]).pipe(Effect.orDie)
+        const [message] = yield* SessionHistory.decodeMessageRowsWithRefs(read, [row]).pipe(Effect.orDie)
         if (!message) return undefined
         const [merged] = withBuffered(row.session_id, [message])
         return { sessionID: row.session_id, message: LiveToolMetadata.overlay(merged) }

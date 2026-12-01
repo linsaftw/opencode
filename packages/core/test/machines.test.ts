@@ -107,7 +107,7 @@ const gatedDatabase = (directory: string, gate: Deferred.Deferred<void>, entered
     Database.Service,
     Effect.gen(function* () {
       const real = yield* Database.Service
-      return Database.Service.of({ db: holdWrites(real.db, gate, entered) })
+      return Database.Service.of({ db: holdWrites(real.db, gate, entered), read: real.read })
     }),
   ).pipe(
     Layer.provide(

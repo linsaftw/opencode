@@ -16,6 +16,12 @@ type DatabaseShape = Effect.Success<typeof makeDatabase>
 
 export interface Interface {
   db: DatabaseShape
+  /**
+   * Read-only connection over the same file, or {@link Interface.db} for in-memory and
+   * injected databases where SQLite gives each connection its own separate database.
+   * Only committed rows are visible here, so it is never used for writes or transactions.
+   */
+  read: DatabaseShape
 }
 
 export const Options = Schema.Struct({
@@ -32,7 +38,11 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/st
 // cross-object I/O.
 // Only a database file the user opens imports their legacy auth.json; in-memory and injected databases belong to
 // embedders and tests, which must not pick up the user's credentials.
-const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, legacyCredentials = false) =>
+const databaseLayer = (
+  lock: Effect.Effect<Semaphore.Semaphore>,
+  legacyCredentials = false,
+  readClient?: Layer.Layer<SqlClient.SqlClient>,
+) =>
   Layer.effect(
     Service,
     Effect.gen(function* () {
@@ -48,7 +58,25 @@ const databaseLayer = (lock: Effect.Effect<Semaphore.Semaphore>, legacyCredentia
       const semaphore = yield* lock
       yield* semaphore.withPermit(DatabaseMigration.apply(db, { legacyCredentials }))
 
-      return { db }
+      // A file database gets its own read-only connection so WAL lets readers proceed while a
+      // writer holds `BEGIN IMMEDIATE`. It is acquired in this layer's scope, so it closes with
+      // the service, and `query_only` keeps it from ever taking a write lock.
+      const read = readClient
+        ? yield* Effect.flatMap(Layer.build(readClient), (client) =>
+            makeDatabase.pipe(
+              Effect.provide(client),
+              Effect.tap((readDb) =>
+                Effect.gen(function* () {
+                  yield* readDb.run("PRAGMA query_only = ON")
+                  yield* readDb.run("PRAGMA busy_timeout = 15000")
+                  yield* readDb.run("PRAGMA cache_size = -64000")
+                }),
+              ),
+            ),
+          )
+        : db
+
+      return { db, read }
     }).pipe(Effect.orDie),
   )
 
@@ -70,7 +98,11 @@ export function layer(options: Options = { path: ":memory:" }) {
       const provide = (filename: string) =>
         (filename === ":memory:"
           ? databaseLayer(Semaphore.make(1))
-          : databaseLayer(Effect.succeed(lockFor(filename)), true)
+          : databaseLayer(
+              Effect.succeed(lockFor(filename)),
+              true,
+              sqliteLayer({ filename, readonly: true, busyTimeout: "15000 millis" }),
+            )
         ).pipe(Layer.provide(sqliteLayer({ filename })))
       const filename = options.path ?? ":memory:"
       if (filename === ":memory:") return provide(filename)

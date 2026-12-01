@@ -210,7 +210,9 @@ describe("saved MCP tools", () => {
           },
         }
       }
-      const pruning = yield* McpResilience.prune({ db: gated }).pipe(Effect.forkChild({ startImmediately: true }))
+      const pruning = yield* McpResilience.prune({ db: gated, read: database.read }).pipe(
+        Effect.forkChild({ startImmediately: true }),
+      )
       yield* Deferred.await(started)
 
       const fresh = McpResilience.encodeSaved({ updated: now, tools: [] })
