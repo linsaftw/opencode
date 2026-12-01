@@ -442,6 +442,61 @@ describe("store read-your-writes overlay", () => {
     }),
   )
 
+  itStore.effect("deferred inbox admission is lost before a barrier, so admission stays synchronous", () =>
+    Effect.gen(function* () {
+      const { bus } = yield* seedSession
+      const inbox = yield* SessionInbox.Service
+      const inboxID = SessionMessage.ID.make("msg_deferred_admit")
+      yield* bus.publishDeferred(SessionEvent.InboxEnqueued, {
+        inboxID,
+        sessionID,
+        item: { type: "user", payload: { text: "pending" }, delivery: "queue" },
+      })
+      expect(bus.buffer.pendingDurable(sessionID)).toBe(true)
+      // Simulate a crash before the flush: the admitted prompt would vanish.
+      yield* bus.buffer.discard(sessionID)
+      expect(yield* inbox.list(sessionID)).toHaveLength(0)
+      // The synchronous path is durable before it returns.
+      yield* inbox.admit({
+        id: inboxID,
+        sessionID,
+        item: { type: "user", payload: { text: "durable" }, delivery: "queue" },
+      })
+      expect((yield* inbox.list(sessionID)).map((item) => item.id)).toContain(inboxID)
+    }),
+  )
+
+  itStore.effect("buffered execution claims and releases would break recovery, so they stay synchronous", () =>
+    Effect.gen(function* () {
+      const { bus } = yield* seedSession
+      const store = yield* SessionStore.Service
+      // A buffered claim is not write-ahead durable: a crash before the flush loses it.
+      yield* bus.buffer.append(
+        sessionID,
+        SessionEvent.Execution.Started,
+        { sessionID },
+        { commit: () => store.claim(sessionID) },
+      )
+      yield* bus.buffer.discard(sessionID)
+      expect(yield* store.listSuspended()).not.toContain(sessionID)
+      // The synchronous claim is durable immediately, so recovery can find it.
+      yield* store.claim(sessionID)
+      expect(yield* store.listSuspended()).toContain(sessionID)
+      // A buffered terminal release could resurrect a completed session after a crash.
+      yield* bus.buffer.append(
+        sessionID,
+        SessionEvent.Execution.Succeeded,
+        { sessionID },
+        { commit: () => store.release(sessionID) },
+      )
+      yield* bus.buffer.discard(sessionID)
+      expect(yield* store.listSuspended()).toContain(sessionID)
+      // The synchronous release clears the claim before the terminal is reported.
+      yield* store.release(sessionID)
+      expect(yield* store.listSuspended()).not.toContain(sessionID)
+    }),
+  )
+
   itStore.effect("deferred step start is visible to history, store, and replay before its flush", () =>
     Effect.gen(function* () {
       const { database, bus } = yield* seedSession

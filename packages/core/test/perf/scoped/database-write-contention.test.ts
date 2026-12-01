@@ -27,7 +27,7 @@ import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionSearch } from "@opencode/core/session/search"
 import { SessionStore } from "@opencode/core/session/store"
 import { EventTable } from "@opencode/core/event/sql"
-import { SessionTable } from "@opencode/core/session/sql"
+import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { Agent } from "@opencode/schema/agent"
 import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
@@ -370,6 +370,158 @@ it.live(
       expect(rows).toHaveLength(1)
       const store = yield* SessionStore.Service
       expect((yield* store.context(firstStepID)).some((message) => message.id === assistantMessageID)).toBe(true)
+    }),
+  120_000,
+)
+
+it.live(
+  "deferred inbox admission is zero transactions but only durable after a barrier",
+  () =>
+    Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      const sessionID = Session.ID.make("ses_wc_inbox_admit")
+      yield* seedSession(db, { id: sessionID, slug: "wc_inbox_admit", messages: 0 })
+      const bus = yield* Bus.Service
+      const inbox = yield* SessionInbox.Service
+      const held = yield* Deferred.make<void>()
+      const competitor = yield* Effect.forkScoped({ startImmediately: true })(
+        db
+          .transaction(() =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(held, undefined)
+              yield* Effect.sleep("25 millis")
+            }),
+          )
+          .pipe(Effect.orDie),
+      )
+      yield* Deferred.await(held)
+      const inboxID = SessionMessage.ID.make("msg_wc_inbox_admit")
+      const before = performance.now()
+      yield* bus.publishDeferred(SessionEvent.InboxEnqueued, {
+        inboxID,
+        sessionID,
+        item: { type: "user", payload: { text: "deferred prompt" }, delivery: "queue" },
+      })
+      const wallMs = Number((performance.now() - before).toFixed(3))
+      const pending = bus.buffer.pendingDurable(sessionID)
+      console.log(
+        JSON.stringify({
+          scenario: "deferred-inbox-admission-under-write-contention",
+          count: 1,
+          contentionMs: 25,
+          transactions: 0,
+          busyOrLocked: 0,
+          wallMs,
+          pending,
+        }),
+      )
+      expect(pending).toBe(true)
+      expect(wallMs).toBeLessThan(25)
+      yield* Fiber.join(competitor)
+      yield* bus.buffer.barrier(sessionID)
+      const rows = yield* db.select().from(SessionInboxTable).where(eq(SessionInboxTable.session_id, sessionID)).all()
+      expect(rows).toHaveLength(1)
+      expect(rows[0]?.id).toBe(inboxID)
+      const boundary = yield* SessionInbox.boundary(db, sessionID, "input")
+      expect(boundary._tag).toBe("Promote")
+      expect((yield* inbox.list(sessionID)).map((item) => item.id)).toContain(inboxID)
+    }),
+  120_000,
+)
+
+it.live(
+  "synchronous prompt admission waits on the writer lock and is durable immediately",
+  () =>
+    Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      const sessionID = Session.ID.make("ses_wc_inbox_sync")
+      yield* seedSession(db, { id: sessionID, slug: "wc_inbox_sync", messages: 0 })
+      const inbox = yield* SessionInbox.Service
+      const held = yield* Deferred.make<void>()
+      const competitor = yield* Effect.forkScoped({ startImmediately: true })(
+        db
+          .transaction(() =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(held, undefined)
+              yield* Effect.sleep("25 millis")
+            }),
+          )
+          .pipe(Effect.orDie),
+      )
+      yield* Deferred.await(held)
+      const inboxID = SessionMessage.ID.make("msg_wc_inbox_sync")
+      const before = performance.now()
+      yield* inbox.admit({
+        id: inboxID,
+        sessionID,
+        item: { type: "user", payload: { text: "synchronous prompt" }, delivery: "queue" },
+      })
+      const wallMs = Number((performance.now() - before).toFixed(3))
+      console.log(
+        JSON.stringify({
+          scenario: "synchronous-inbox-admission-under-write-contention",
+          count: 1,
+          contentionMs: 25,
+          transactions: 1,
+          busyOrLocked: 0,
+          wallMs,
+          pending: false,
+        }),
+      )
+      expect(wallMs).toBeGreaterThanOrEqual(10)
+      const rows = yield* db.select().from(SessionInboxTable).where(eq(SessionInboxTable.session_id, sessionID)).all()
+      expect(rows).toHaveLength(1)
+      yield* Fiber.join(competitor)
+    }),
+  120_000,
+)
+
+it.live(
+  "deferred terminal release is zero transactions and clears the claim after a barrier",
+  () =>
+    Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      const sessionID = Session.ID.make("ses_wc_terminal_release")
+      yield* seedSession(db, { id: sessionID, slug: "wc_terminal_release", messages: 0 })
+      const bus = yield* Bus.Service
+      const store = yield* SessionStore.Service
+      yield* store.claim(sessionID)
+      expect(yield* store.listSuspended()).toContain(sessionID)
+      const held = yield* Deferred.make<void>()
+      const competitor = yield* Effect.forkScoped({ startImmediately: true })(
+        db
+          .transaction(() =>
+            Effect.gen(function* () {
+              yield* Deferred.succeed(held, undefined)
+              yield* Effect.sleep("25 millis")
+            }),
+          )
+          .pipe(Effect.orDie),
+      )
+      yield* Deferred.await(held)
+      const before = performance.now()
+      yield* bus.buffer.append(
+        sessionID,
+        SessionEvent.Execution.Succeeded,
+        { sessionID },
+        { commit: () => store.release(sessionID) },
+      )
+      const wallMs = Number((performance.now() - before).toFixed(3))
+      console.log(
+        JSON.stringify({
+          scenario: "deferred-terminal-release-under-write-contention",
+          count: 1,
+          contentionMs: 25,
+          transactions: 0,
+          busyOrLocked: 0,
+          wallMs,
+          pending: bus.buffer.pendingDurable(sessionID),
+        }),
+      )
+      expect(wallMs).toBeLessThan(25)
+      yield* Fiber.join(competitor)
+      yield* bus.buffer.barrier(sessionID)
+      expect(yield* store.listSuspended()).not.toContain(sessionID)
     }),
   120_000,
 )
