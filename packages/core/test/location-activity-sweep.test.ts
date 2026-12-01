@@ -22,6 +22,7 @@ import { SessionExecution } from "@opencode/core/session/execution"
 import { SessionStore } from "@opencode/core/session/store"
 import { SessionRunner } from "@opencode/core/session/runner/index"
 import { testEffect } from "./lib/effect"
+import { makeLocationServiceMap } from "./fixture/location-service-map"
 
 // Counts every Config.entries() read: the sweep evaluates idleTimeout, which reads each cached location's config.
 let configReads = 0
@@ -45,7 +46,7 @@ const locations = Layer.effect(
   LocationServiceMap.Service,
   Effect.gen(function* () {
     const bus = yield* Bus.Service
-    return yield* LocationServiceMap.make(
+    return yield* makeLocationServiceMap(
       (ref: Location.Ref) =>
         // oxlint-disable-next-line typescript-eslint/no-unsafe-type-assertion
         Layer.mergeAll(
@@ -132,7 +133,7 @@ describe("LocationActivity sweep probe", () => {
       // One read per location on the first sweep; the config version is unchanged for the rest of the hour.
       expect(hourReads).toBe(COUNT)
       expect(timeline.at(-1)!.cached).toBe(0)
-      expect(evictedAt.map((row) => row.minute)).toEqual([61])
+      expect(evictedAt.map((row) => row.minute)).toEqual([60])
     }),
   )
 

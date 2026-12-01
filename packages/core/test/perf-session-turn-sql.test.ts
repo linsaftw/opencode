@@ -101,6 +101,7 @@ const countingClient = Layer.effect(
                 get(s, key) {
                   if (key === "values") return timed(s.values, sql)
                   if (key === "withoutTransform") return timed(s.withoutTransform, sql)
+                  // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding requires receiver-aware property access.
                   return Reflect.get(s, key)
                 },
               })
@@ -110,6 +111,7 @@ const countingClient = Layer.effect(
               if (counting) transactions += 1
               return (target.withTransaction as (...args: Array<unknown>) => unknown)(effect)
             }
+          // oxlint-disable-next-line no-restricted-globals -- Proxy forwarding requires receiver-aware property access.
           return Reflect.get(target, prop, target)
         },
       }),
@@ -118,7 +120,7 @@ const countingClient = Layer.effect(
 
 const cassetteModel = OpenAIChat.route
   .with({ endpoint: { baseURL: "https://api.openai.com/v1" }, auth: Auth.bearer("fixture"), maxTokens: 20, temperature: 0 })
-  .model({ id: "gpt-4o-mini", capabilities: { promptCacheKey: true } })
+  .model({ id: "gpt-4o-mini", capabilities: { cache: { affinity: true } } })
 const models = Layer.mock(SessionRunnerModel.Service)({
   select: (session) => Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: session.id })),
   resolve: () =>

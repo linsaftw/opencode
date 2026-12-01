@@ -2,10 +2,11 @@ import { describe, expect, test } from "bun:test"
 import { Database } from "bun:sqlite"
 import { Effect } from "effect"
 import schema from "@opencode/core/database/schema.gen"
+import { DatabaseMigration } from "@opencode/core/database/migration"
 import migration from "@opencode/core/database/migration/20261127183842_session_list_index"
 import { Global } from "@opencode/util/global"
 
-type Tx = Parameters<typeof migration.up>[0]
+type Tx = Parameters<typeof DatabaseMigration.execute>[1]
 
 const rawTx = (db: Database) =>
   ({
@@ -90,7 +91,7 @@ describe("session list indexes", () => {
     const beforePlans = Object.values(queries).map(([sql, params]) => plan(before, sql, params))
     const beforeHash = hash(results(before).map((rows) => rows.map((row) => row.id)))
 
-    run(migration.up(rawTx(before)))
+    run(DatabaseMigration.execute(migration, rawTx(before)))
 
     const afterPlans = Object.values(queries).map(([sql, params]) => plan(before, sql, params))
     const afterHash = hash(results(before).map((rows) => rows.map((row) => row.id)))
@@ -128,7 +129,7 @@ describe("session list indexes", () => {
     createTables(db)
     reversePreState(db)
     seed(db, 0, SEED)
-    run(migration.up(rawTx(db)))
+    run(DatabaseMigration.execute(migration, rawTx(db)))
     const names = (all(db, "SELECT name FROM sqlite_master WHERE type = 'index' AND tbl_name = 'session_v2'", []) as {
       name: string
     }[]).map((row) => row.name)

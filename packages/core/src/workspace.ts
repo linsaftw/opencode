@@ -16,6 +16,7 @@ import {
   Ref,
   Schema,
   Scope,
+  Semaphore,
 } from "effect"
 import { Database } from "./database/database.js"
 import { KeyedMutex } from "./effect/keyed-mutex.js"
@@ -29,8 +30,10 @@ import { WorkspaceTable } from "./workspace/sql.js"
 export const ID = Workspace.ID
 export type ID = Workspace.ID
 
+const isWorkspaceID = Schema.is(ID)
+
 /** Disjoint from Machines.Name (which disallows underscores) and from "local". */
-export const isID = (value: string): value is ID => /^wrk_[A-Za-z0-9_-]+$/.test(value)
+export const isID = (value: string): value is ID => isWorkspaceID(value)
 
 const IDLE_PREFIX = "workspace.idle:"
 const idleKey = (workspaceID: ID) => `${IDLE_PREFIX}${workspaceID}`
@@ -113,6 +116,8 @@ export interface Options {
   readonly pollInterval?: Duration.Input | null
   /** Called with the earliest pending idle-suspend epoch timestamp whenever deadlines change (e.g. `storage.setAlarm`). */
   readonly onIdleScheduled?: (atMs: number) => Effect.Effect<void, unknown>
+  /** Called when no idle-suspend deadlines remain so any previously armed external timer can be cleared (e.g. `storage.deleteAlarm`). */
+  readonly onIdleCleared?: () => Effect.Effect<void, unknown>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/Workspace") {}
@@ -158,6 +163,8 @@ const layer = (options: Options) =>
       // Destroy cancels the racing provision body by settling the deferred.
       const attempts = new Map<ID, Deferred.Deferred<Info, ReadinessError>>()
       const locks = KeyedMutex.makeUnsafe<ID>()
+      // Lock order: locks(workspaceID) -> idleAlarmSemaphore -> db semaphore.
+      const idleAlarmSemaphore = Semaphore.makeUnsafe(1)
       const fork = yield* FiberSet.makeRuntime<never, void, never>()
       const idleThreshold = Duration.toMillis(options.idleThreshold ?? Duration.minutes(20))
       const keepWarm = options.keepWarm === undefined ? idleThreshold : Duration.toMillis(options.keepWarm)
@@ -215,19 +222,14 @@ const layer = (options: Options) =>
 
       const readIdleDue = (workspaceID: ID) => Effect.map(kv.get(idleKey(workspaceID)), parseDeadline)
 
-      const listPendingIdle = (
-        after?: string,
-      ): Effect.Effect<ReadonlyArray<{ readonly id: ID; readonly dueAt: number }>> =>
-        Effect.gen(function* () {
-          const page = yield* kv.scan({ prefix: IDLE_PREFIX, after, limit: 1000 })
-          const entries = page.entries.flatMap((entry) => {
+      const listPendingIdle = () =>
+        Effect.map(KV.scanAll(kv, IDLE_PREFIX, 1000), (entries) =>
+          entries.flatMap((entry) => {
             const id = entry.key.slice(IDLE_PREFIX.length)
             const dueAt = parseDeadline(entry.value)
             return isID(id) && dueAt !== undefined ? [{ id, dueAt }] : []
-          })
-          if (!page.next) return entries
-          return [...entries, ...(yield* listPendingIdle(page.next))]
-        })
+          }),
+        )
 
       const earliestPending = () => [...pending.values()].reduce((min, dueAt) => Math.min(min, dueAt), Number.POSITIVE_INFINITY)
 
@@ -248,24 +250,37 @@ const layer = (options: Options) =>
         yield* kv.remove(idleKey(workspaceID))
       })
 
-      const scheduleNextIdle = (force = false) =>
-        Effect.gen(function* () {
-          if (!options.onIdleScheduled) return
-          if (pending.size === 0) {
-            yield* Ref.set(scheduledIdleAt, undefined)
-            return
-          }
-          const earliest = earliestPending()
-          if (!force && earliest === (yield* Ref.get(scheduledIdleAt))) return
-          yield* options.onIdleScheduled(earliest).pipe(
-            Effect.tap(() => Ref.set(scheduledIdleAt, earliest)),
-            Effect.catchCause((cause) =>
-              Ref.set(scheduledIdleAt, undefined).pipe(
-                Effect.andThen(Effect.logError("workspace idle scheduling failed", cause)),
+      const scheduleNextIdle = (force = false) => {
+        if (!options.onIdleScheduled && !options.onIdleCleared) return Effect.void
+        return idleAlarmSemaphore.withPermits(1)(
+          Effect.gen(function* () {
+            if (pending.size === 0) {
+              if (!options.onIdleCleared) {
+                yield* Ref.set(scheduledIdleAt, undefined)
+                return
+              }
+              const previous = yield* Ref.get(scheduledIdleAt)
+              if (!force && previous === undefined) return
+              yield* options.onIdleCleared().pipe(
+                Effect.tap(() => Ref.set(scheduledIdleAt, undefined)),
+                Effect.catchCause((cause) => Effect.logError("workspace idle clearing failed", cause)),
+              )
+              return
+            }
+            if (!options.onIdleScheduled) return
+            const earliest = earliestPending()
+            if (!force && earliest === (yield* Ref.get(scheduledIdleAt))) return
+            yield* options.onIdleScheduled(earliest).pipe(
+              Effect.tap(() => Ref.set(scheduledIdleAt, earliest)),
+              Effect.catchCause((cause) =>
+                Ref.set(scheduledIdleAt, undefined).pipe(
+                  Effect.andThen(Effect.logError("workspace idle scheduling failed", cause)),
+                ),
               ),
-            ),
-          )
-        })
+            )
+          }),
+        )
+      }
 
       const provision = Effect.fn("Workspace.provision")((workspaceID: ID) =>
         Effect.suspend(() => {
@@ -398,8 +413,14 @@ const layer = (options: Options) =>
                   Cause.hasInterruptsOnly(cause)
                     ? Effect.interrupt
                     : Effect.logError("workspace idle suspension failed", cause).pipe(
+                        // Evict any cached connection so a broken or half-suspended handle is not reused.
+                        Effect.andThen(dropConnection(workspaceID)),
                         // Back off so a broken/missing provider never spams retries on every poll or scheduled wake.
-                        Effect.andThen(armIdle(workspaceID, now + idleThreshold)),
+                        Effect.andThen(
+                          Effect.flatMap(Clock.currentTimeMillis, (failedAt) =>
+                            armIdle(workspaceID, failedAt + idleThreshold),
+                          ),
+                        ),
                         Effect.as(undefined),
                       ),
                 ),
@@ -438,38 +459,48 @@ const layer = (options: Options) =>
       return Service.of({
         create: Effect.fn("Workspace.create")(function* (input) {
           const workspaceID = input.id ?? ID.create()
-          const existing = yield* db
-            .select({ provider: WorkspaceTable.provider })
-            .from(WorkspaceTable)
-            .where(eq(WorkspaceTable.id, workspaceID))
-            .get()
-            .pipe(Effect.orDie)
-          if (existing) {
-            if (existing.provider === input.provider) return workspaceID
-            return yield* new CreateConflict({
-              workspaceID,
-              provider: input.provider,
-              existingProvider: existing.provider,
-            })
-          }
-          yield* registry.get(input.provider)
-          const now = yield* Clock.currentTimeMillis
-          const inserted = yield* db
-            .insert(WorkspaceTable)
-            .values({ id: workspaceID, provider: input.provider, binding: null, created_at: now, last_used_at: now })
-            .onConflictDoNothing()
-            .returning({ id: WorkspaceTable.id })
-            .get()
-            .pipe(Effect.orDie)
-          if (inserted) return workspaceID
-          const row = yield* load(workspaceID).pipe(Effect.orDie)
-          if (row.provider !== input.provider)
-            return yield* new CreateConflict({
-              workspaceID,
-              provider: input.provider,
-              existingProvider: row.provider,
-            })
-          return workspaceID
+          return yield* locks.withLock(workspaceID)(
+            Effect.gen(function* () {
+              const existing = yield* db
+                .select({ provider: WorkspaceTable.provider })
+                .from(WorkspaceTable)
+                .where(eq(WorkspaceTable.id, workspaceID))
+                .get()
+                .pipe(Effect.orDie)
+              if (existing) {
+                if (existing.provider === input.provider) return workspaceID
+                return yield* new CreateConflict({
+                  workspaceID,
+                  provider: input.provider,
+                  existingProvider: existing.provider,
+                })
+              }
+              yield* registry.get(input.provider)
+              const now = yield* Clock.currentTimeMillis
+              const inserted = yield* db
+                .insert(WorkspaceTable)
+                .values({
+                  id: workspaceID,
+                  provider: input.provider,
+                  binding: null,
+                  created_at: now,
+                  last_used_at: now,
+                })
+                .onConflictDoNothing()
+                .returning({ id: WorkspaceTable.id })
+                .get()
+                .pipe(Effect.orDie)
+              if (inserted) return workspaceID
+              const row = yield* load(workspaceID).pipe(Effect.orDie)
+              if (row.provider !== input.provider)
+                return yield* new CreateConflict({
+                  workspaceID,
+                  provider: input.provider,
+                  existingProvider: row.provider,
+                })
+              return workspaceID
+            }),
+          )
         }),
         attach: Effect.fn("Workspace.attach")(function* (input) {
           yield* registry.get(input.provider)
@@ -514,7 +545,7 @@ const layer = (options: Options) =>
                 .run()
                 .pipe(Effect.orDie)
               yield* disarmIdle(workspaceID)
-              yield* scheduleNextIdle()
+              yield* scheduleNextIdle(true)
               return workspaceID
             }),
           )
@@ -612,7 +643,7 @@ const layer = (options: Options) =>
               )
               yield* db.delete(WorkspaceTable).where(eq(WorkspaceTable.id, workspaceID)).run().pipe(Effect.orDie)
               yield* disarmIdle(workspaceID)
-              yield* scheduleNextIdle()
+              yield* scheduleNextIdle(true)
               return { destroyed: true }
             }),
           )

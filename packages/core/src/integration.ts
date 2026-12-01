@@ -10,9 +10,9 @@ import {
   Equal,
   Exit,
   Fiber,
-  Latch,
   Layer,
   Metric,
+  Queue,
   Schema,
   Scope,
   Stream,
@@ -211,11 +211,6 @@ export interface Interface extends State.Transformable<Editor> {
     }) => Effect.Effect<void, AuthorizationError>
     /** Selects a stored credential as the active integration connection. */
     readonly activate: (credentialID: Credential.ID) => Effect.Effect<void>
-    /** Updates a stored credential exposed as a connection. */
-    readonly update: (
-      credentialID: Credential.ID,
-      updates: Partial<Pick<Credential.Info, "label">>,
-    ) => Effect.Effect<void>
     /** Removes a stored credential connection. */
     readonly remove: (credentialID: Credential.ID) => Effect.Effect<void>
     /** Reports or clears a runtime problem with a connection; `get` and `list` project it onto the connection. */
@@ -266,9 +261,9 @@ export class Service extends Context.Service<Service, Interface>()("@opencode/In
 const attemptLifetime = Duration.toMillis(Duration.minutes(10))
 const terminalRetention = Duration.toMillis(Duration.minutes(1))
 const scrubInterval = Duration.seconds(30)
-// Counts wakeups of the shared scrub fiber; idle integrations wake it zero times.
+// Counts activations of the integration attempt scrubbers; idle integrations wake them zero times.
 export const scrubWakeups = Metric.counter("opencode_integration_scrub_wakeups_total", {
-  description: "Wakeups of the integration attempt scrubber",
+  description: "Activations of the integration attempt scrubbers",
 })
 
 type AttemptTime = { created: number; expires: number }
@@ -314,8 +309,6 @@ const layer = Layer.effect(
     const scope = yield* Scope.Scope
     const attempts = SynchronizedRef.makeUnsafe(new Map<AttemptID, AttemptEntry>())
     const commandAttempts = SynchronizedRef.makeUnsafe(new Map<AttemptID, CommandAttemptEntry>())
-    // Closed while no attempt is tracked, so the scrubber sleeps instead of polling empty maps.
-    const scrubLatch = Latch.makeUnsafe(false)
     // Runtime-only: statuses describe the current process's view of a connection and are not persisted.
     const statuses = new Map<string, IntegrationConnection.Status>()
     const statusKey = (integrationID: ID, connection: IntegrationConnection.Info) =>
@@ -568,27 +561,35 @@ const layer = Layer.effect(
       yield* Scope.close(attempt.scope, Exit.void)
     })
 
-    const tracked = Effect.gen(function* () {
-      const oauth = yield* SynchronizedRef.get(attempts)
-      const command = yield* SynchronizedRef.get(commandAttempts)
-      return oauth.size + command.size > 0
+    // Arm each scrubber timer only while its map has entries so idle Locations keep no timers pending.
+    const startScrubber = Effect.fnUntraced(function* <Pending extends PendingAttempt | PendingCommandAttempt>(
+      ref: AttemptRef<Pending>,
+      expire: (attemptID: AttemptID, attempt: Pending) => Effect.Effect<void>,
+    ) {
+      const wake = yield* Queue.sliding<void>(1)
+      yield* Effect.gen(function* () {
+        while (true) {
+          yield* Queue.clear(wake)
+          if ((yield* SynchronizedRef.get(ref)).size === 0) {
+            yield* Queue.take(wake)
+            continue
+          }
+          yield* Effect.sleep(scrubInterval)
+          yield* Metric.update(scrubWakeups, 1)
+          yield* scrub(ref, expire)
+        }
+      }).pipe(Effect.forkIn(scope, { startImmediately: true }))
+      return () => Queue.offerUnsafe(wake, undefined)
     })
-    const scrubAll = Effect.gen(function* () {
-      yield* Metric.update(scrubWakeups, 1)
-      yield* scrub(attempts, (attemptID, attempt) =>
-        Effect.logInfo("integration oauth attempt closed", {
-          integrationID: attempt.integrationID,
-          attemptID,
-          reason: "expired",
-        }).pipe(Effect.andThen(close(attempt.scope))),
-      )
-      yield* scrub(commandAttempts, (_, attempt) => close(attempt.scope))
-      if (yield* tracked) return yield* Effect.sleep(scrubInterval)
-      yield* Latch.close(scrubLatch)
-      // An attempt inserted between the check and the close must reopen the latch.
-      if (yield* tracked) yield* Latch.open(scrubLatch)
-    })
-    yield* Effect.forever(Latch.whenOpen(scrubLatch, scrubAll)).pipe(Effect.forkIn(scope))
+
+    const wakeOAuth = yield* startScrubber(attempts, (attemptID, attempt) =>
+      Effect.logInfo("integration oauth attempt closed", {
+        integrationID: attempt.integrationID,
+        attemptID,
+        reason: "expired",
+      }).pipe(Effect.andThen(close(attempt.scope))),
+    )
+    const wakeCommand = yield* startScrubber(commandAttempts, (_, attempt) => close(attempt.scope))
 
     const connectOAuth = Effect.fn("Integration.oauth.connect")(function* (input: {
       readonly integrationID: ID
@@ -624,7 +625,7 @@ const layer = Layer.effect(
           time,
         }),
       )
-      yield* Latch.open(scrubLatch)
+      wakeOAuth()
       if (authorization.mode === "auto") {
         yield* authorization.callback.pipe(
           Effect.exit,
@@ -669,7 +670,7 @@ const layer = Layer.effect(
           time,
         }),
       )
-      yield* Latch.open(scrubLatch)
+      wakeCommand()
 
       yield* Effect.gen(function* () {
         const handle = yield* processes.spawn(
@@ -783,9 +784,6 @@ const layer = Layer.effect(
           })
         }),
         activate: Effect.fn("Integration.connection.activate")((credentialID) => credentials.activate(credentialID)),
-        update: Effect.fn("Integration.connection.update")((credentialID, updates) =>
-          credentials.update(credentialID, updates),
-        ),
         remove: Effect.fn("Integration.connection.remove")(function* (credentialID) {
           const credential = yield* credentials.get(credentialID)
           const value = credential?.value
