@@ -15,7 +15,7 @@ import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionStore } from "@opencode/core/session/store"
-import { SessionTable } from "@opencode/core/session/sql"
+import { SessionTable, SessionMessageTable } from "@opencode/core/session/sql"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { tmpdir } from "./fixture/tmpdir"
 
@@ -55,6 +55,26 @@ const seedSession = (db: Database.Interface["db"], id = sessionID, title = "read
 
 const runScoped = <A, E>(effect: Effect.Effect<A, E, Database.Service | Scope.Scope>, directory: string) =>
   effect.pipe(Effect.scoped, Effect.provide(fileDatabase(directory)), Effect.runPromise)
+
+const seedAssistant = (db: Database.Interface["db"], id = SessionMessage.ID.make("msg_read_assistant")) =>
+  db
+    .insert(SessionMessageTable)
+    .values({
+      id,
+      session_id: sessionID,
+      type: "assistant",
+      seq: 900_000,
+      time_created: 1_000,
+      time_updated: 1_000,
+      data: {
+        agent: "build",
+        model: { id: "model", providerID: "provider" },
+        content: [{ type: "text", text: "committed assistant" }],
+        time: { created: 1_000, completed: 2_000 },
+      },
+    })
+    .run()
+    .pipe(Effect.orDie)
 
 const createTable = (db: Database.Interface["db"]) =>
   db.run(sql`CREATE TABLE IF NOT EXISTS read_probe (id INTEGER PRIMARY KEY, value TEXT)`).pipe(Effect.orDie)
@@ -261,4 +281,92 @@ test("listSuspended sees a committed claim and is not blocked by a held writer",
   expect(result.committed).toEqual([sessionID])
   expect(result.during).toEqual([sessionID])
   expect(result.took).toBeLessThan(125)
+})
+
+test("session get returns immediately while a writer holds a transaction", async () => {
+  await using tmp = await tmpdir()
+  const result = await Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    yield* seedSession(db, sessionID, "before held writer")
+    const store = yield* SessionStore.Service
+    const started = yield* Deferred.make<void>()
+    const writer = yield* Effect.forkScoped(
+      db
+        .transaction(() =>
+          Effect.gen(function* () {
+            yield* db.update(SessionTable).set({ title: "held writer" }).run().pipe(Effect.orDie)
+            yield* Deferred.succeed(started, undefined)
+            yield* Effect.sleep("250 millis")
+          }),
+        )
+        .pipe(Effect.orDie),
+    )
+    yield* Deferred.await(started)
+    const began = performance.now()
+    const session = yield* store.get(sessionID)
+    const took = performance.now() - began
+    yield* Fiber.join(writer)
+    return { session, took }
+  }).pipe(Effect.scoped, Effect.provide(storeLayer(tmp.path)), Effect.runPromise)
+  expect(result.session?.title).toBe("before held writer")
+  expect(result.took).toBeLessThan(125)
+})
+
+test("session get sees a committed rename", async () => {
+  await using tmp = await tmpdir()
+  const session = await Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    yield* seedSession(db, sessionID, "original")
+    const bus = yield* Bus.Service
+    const store = yield* SessionStore.Service
+    yield* bus.publish(SessionEvent.Renamed, { sessionID, title: "renamed" })
+    return yield* store.get(sessionID)
+  }).pipe(Effect.scoped, Effect.provide(storeLayer(tmp.path)), Effect.runPromise)
+  expect(session?.title).toBe("renamed")
+})
+
+test("lastAssistantAfter returns immediately while a writer holds a transaction", async () => {
+  await using tmp = await tmpdir()
+  const result = await Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    yield* seedSession(db)
+    yield* seedAssistant(db)
+    const store = yield* SessionStore.Service
+    const started = yield* Deferred.make<void>()
+    const writer = yield* Effect.forkScoped(
+      db
+        .transaction(() =>
+          Effect.gen(function* () {
+            yield* db.update(SessionTable).set({ title: "held writer" }).run().pipe(Effect.orDie)
+            yield* Deferred.succeed(started, undefined)
+            yield* Effect.sleep("250 millis")
+          }),
+        )
+        .pipe(Effect.orDie),
+    )
+    yield* Deferred.await(started)
+    const began = performance.now()
+    const assistant = yield* store.lastAssistantAfter({ sessionID })
+    const took = performance.now() - began
+    yield* Fiber.join(writer)
+    return { assistant, took }
+  }).pipe(Effect.scoped, Effect.provide(storeLayer(tmp.path)), Effect.runPromise)
+  const content = result.assistant?.content as ReadonlyArray<{ type: string; text?: string }> | undefined
+  expect(content?.some((part) => part.type === "text" && part.text === "committed assistant")).toBe(true)
+  expect(result.took).toBeLessThan(125)
+})
+
+test("lastAssistantAfter sees a committed assistant message", async () => {
+  await using tmp = await tmpdir()
+  const assistant = await Effect.gen(function* () {
+    const { db } = yield* Database.Service
+    yield* seedSession(db)
+    const store = yield* SessionStore.Service
+    const before = yield* store.lastAssistantAfter({ sessionID })
+    yield* seedAssistant(db)
+    const after = yield* store.lastAssistantAfter({ sessionID })
+    return { before, after }
+  }).pipe(Effect.scoped, Effect.provide(storeLayer(tmp.path)), Effect.runPromise)
+  expect(assistant.before).toBeUndefined()
+  expect(assistant.after).toBeDefined()
 })

@@ -75,6 +75,17 @@ describe("SubagentReport settlement", () => {
           delivery: "steer",
         },
       ])
+
+      // The public read path (Database.read) must see the claim release and the terminal
+      // assistant immediately after the settlement commit, not a stale pre-settlement view.
+      const store = yield* SessionStore.Service
+      const readChild = yield* store.get(child)
+      expect(readChild?.parentID).toBe(parent)
+      const readAssistant = yield* store.lastAssistantAfter({ sessionID: child })
+      const content = readAssistant?.content as
+        | ReadonlyArray<{ readonly type: string; readonly text?: string }>
+        | undefined
+      expect(content?.some((part) => part.type === "text" && part.text === "Investigation complete")).toBe(true)
     }),
   )
 
@@ -595,6 +606,7 @@ describe("SubagentReport outbox", () => {
 
       // Simulated crash right after the terminal publish: the release and outbox row are
       // already durable, and nothing has been admitted for the parent yet.
+      yield* settlement.before()
       yield* settlement.commit()
       expect(yield* claimValue(database, child)).toBeNull()
       expect(yield* SessionInbox.list(database.db, parent)).toEqual([])
@@ -644,6 +656,7 @@ describe("SubagentReport outbox", () => {
         run: Effect.never,
       })
       const revertSettlement = yield* report.prepare(revertChild, { type: "succeeded" })
+      yield* revertSettlement.before()
       yield* revertSettlement.commit()
       yield* revertSettlement.deliver
       expect(yield* SessionInbox.list(database.db, parent)).toHaveLength(2)
@@ -691,6 +704,7 @@ describe("SubagentReport outbox", () => {
         if (!afterCommit) {
           yield* database.db.delete(SessionTable).where(eq(SessionTable.id, parent)).run().pipe(Effect.orDie)
         }
+        yield* settlement.before()
         yield* settlement.commit()
         if (afterCommit) {
           yield* database.db.delete(SessionTable).where(eq(SessionTable.id, parent)).run().pipe(Effect.orDie)
@@ -750,6 +764,64 @@ describe("SubagentReport outbox", () => {
     }),
   )
 })
+
+it.effect("settlement reads the committed view before the claim release transaction", () =>
+  Effect.gen(function* () {
+    const child = sessionID("ses_order_child")
+    const parent = sessionID("ses_order_parent")
+    const calls: string[] = []
+    let released = false
+    let recorded: Job.SubagentOutboxReport | undefined
+    const read = (name: string) =>
+      Effect.sync(() => {
+        if (released) throw new Error(`${name} ran after the terminal release`)
+        calls.push(name)
+      })
+    const childSession = {
+      id: child,
+      parentID: parent,
+      agent: "explore",
+      title: "Order audit",
+    } as unknown as SessionSchema.Info
+    const parentSession = { id: parent } as unknown as SessionSchema.Info
+    const assistant = {
+      type: "assistant",
+      content: [{ type: "text", text: "done" }],
+    } as unknown as SessionMessage.Assistant
+    const store = {
+      get: (id: SessionID) => read(`get:${id}`).pipe(Effect.as(id === child ? childSession : parentSession)),
+      lastAssistantAfter: () => read("lastAssistantAfter").pipe(Effect.as(assistant)),
+      release: () =>
+        Effect.sync(() => {
+          released = true
+          calls.push("release")
+        }),
+    }
+    const jobs = {
+      prepareSubagentReport: () => Effect.succeed({ mode: "none" as const }),
+      recordSubagentReport: (report: Job.SubagentOutboxReport) =>
+        Effect.sync(() => {
+          calls.push("record")
+          recorded = report
+        }),
+      deleteBackgroundRow: () => Effect.void,
+      runningBackground: Effect.succeed([]),
+    } as unknown as Job.Interface
+    const report = SubagentReport.make({
+      store,
+      jobs,
+      inbox: { admit: () => Effect.die("unused") } as unknown as SubagentReport.Inbox,
+      wake: () => Effect.void,
+      draining: Effect.succeed(new Set()),
+    })
+    report.started(child, { startedSeq: 1 })
+    const settlement = yield* report.prepare(child, { type: "succeeded" })
+    yield* settlement.before()
+    yield* settlement.commit()
+    expect(calls).toEqual([`get:${child}`, `get:${child}`, `get:${parent}`, "lastAssistantAfter", "release", "record"])
+    expect(recorded?.output).toContain("done")
+  }),
+)
 
 function sessionID(value: string): SessionID {
   return SessionSchema.ID.make(value)

@@ -149,6 +149,15 @@ const seed = (db: Database.Interface["db"]) =>
         )
         .pipe(Effect.orDie)
     }
+    yield* db
+      .run(
+        sql.raw(
+          `INSERT OR IGNORE INTO session_message (id, session_id, type, seq, time_created, time_updated, data) VALUES ` +
+            `('msg_read_bench_assistant', '${sessionID}', 'assistant', 900000, 1000, 1000, ` +
+            `'{"agent":"build","model":{"id":"model","providerID":"provider"},"content":[{"type":"text","text":"seed result"}],"time":{"created":1000,"completed":2000}}')`,
+        ),
+      )
+      .pipe(Effect.orDie)
   })
 
 const knownMessageIDFor = (index: number) =>
@@ -222,14 +231,26 @@ const benchmark = <A>(connection: "before" | "after", scenario: Scenario<A>) =>
 const scenarios = (): ReadonlyArray<Scenario<unknown>> => [
   {
     name: "session-get",
-    // Stays on the writer: subagent settlement reads inside Bus.publish's write transaction.
-    improves: false,
+    improves: true,
     run: () =>
       Effect.gen(function* () {
         const store = yield* SessionStore.Service
         return yield* store.get(sessionID)
       }).pipe(Effect.orDie),
     verify: (value) => expect(value).toBeDefined(),
+  },
+  {
+    name: "session-last-assistant",
+    improves: true,
+    run: () =>
+      Effect.gen(function* () {
+        const store = yield* SessionStore.Service
+        return yield* store.lastAssistantAfter({ sessionID })
+      }).pipe(Effect.orDie),
+    verify: (value) => {
+      const message = value as { content?: ReadonlyArray<{ type: string; text?: string }> } | undefined
+      expect(message?.content?.some((part) => part.type === "text" && part.text === "seed result")).toBe(true)
+    },
   },
   {
     name: "session-list",
@@ -249,7 +270,7 @@ const scenarios = (): ReadonlyArray<Scenario<unknown>> => [
         const store = yield* SessionStore.Service
         return yield* store.context(sessionID)
       }).pipe(Effect.orDie),
-    verify: (value) => expect((value as ReadonlyArray<unknown>).length).toBe(MESSAGES),
+    verify: (value) => expect((value as ReadonlyArray<unknown>).length).toBe(MESSAGES + 1),
   },
   {
     name: "session-messages",

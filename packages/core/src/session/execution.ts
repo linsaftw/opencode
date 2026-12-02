@@ -167,6 +167,9 @@ export const layer = Layer.effect(
             if (outcome.type === "interrupted") yield* jobs.cancel(sessionID)
             // Never let a buffered Step.Ended/Step.Failed overtake the durable terminal release.
             yield* bus.buffer.barrier(sessionID)
+            // Settle from the committed view without holding or waiting on the writer; the
+            // commit callback below releases the claim and records the report atomically.
+            yield* settlement.before()
             yield* publishTerminal(bus, sessionID, outcome, settlement.commit)
             // Post-commit delivery is best effort: a retained outbox marker is recovered on the
             // next restart, and a delivery defect must not fail the settled hook.

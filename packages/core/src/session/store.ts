@@ -55,11 +55,6 @@ export type MessagesInput = {
 }
 
 export interface Interface {
-  /**
-   * Reads the Session row on the primary connection. The settlement commit runs its lookups
-   * inside `Bus.publish`'s write transaction, so this read must see that transaction's writes;
-   * every other caller is a pure read but shares this single method.
-   */
   readonly get: (sessionID: Session.ID) => Effect.Effect<Session.Info | undefined>
   readonly list: (input?: ListInput) => Effect.Effect<Session.Info[]>
   readonly messages: (input: MessagesInput) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
@@ -68,9 +63,6 @@ export interface Interface {
    * The newest completed, error-free assistant message above the sequence
    * bound. Reads newest-first in pages so a long run of incomplete steps does
    * not decode the whole history.
-   *
-   * Runs on the primary connection: subagent settlement calls it from inside the terminal
-   * `Bus.publish` write transaction, where the read side must see that transaction's view.
    */
   readonly lastAssistantAfter: (input: {
     readonly sessionID: Session.ID
@@ -166,7 +158,7 @@ const layer = Layer.effect(
 
     return Service.of({
       get: Effect.fnUntraced(function* (sessionID) {
-        const row = yield* db.select().from(SessionTable).where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie)
+        const row = yield* read.select().from(SessionTable).where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie)
         return row ? fromRow(row) : undefined
       }),
       list: Effect.fn("SessionStore.list")(function* (input = {}) {
@@ -231,7 +223,7 @@ const layer = Layer.effect(
         yield* flushDurable(input.sessionID)
         let cursorSeq: number | undefined
         while (true) {
-          const rows = yield* db
+          const rows = yield* read
             .select()
             .from(SessionMessageTable)
             .where(
@@ -246,7 +238,7 @@ const layer = Layer.effect(
             .limit(20)
             .all()
             .pipe(Effect.orDie)
-          for (const message of yield* SessionHistory.decodeMessageRows(db, rows)) {
+          for (const message of yield* SessionHistory.decodeMessageRows(read, rows)) {
             if (message.type === "assistant" && message.time.completed !== undefined && message.error === undefined)
               return message
           }

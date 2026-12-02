@@ -145,6 +145,7 @@ export const make = (deps: Deps) => {
       jobState.mode === "none"
     ) {
       return {
+        before: () => Effect.void,
         commit: () => deps.store.release(sessionID, period?.startedSeq),
         deliver: Effect.void,
       }
@@ -155,21 +156,18 @@ export const make = (deps: Deps) => {
 
     const box: { postCommit: PostCommit } = { postCommit: { type: "none" } }
 
-    // Runs inside Bus.publish's BEGIN IMMEDIATE transaction: pure flat db.* + Clock only.
-    // Never touch Job's SynchronizedRef or open a nested transaction here.
-    // SessionStore.get and lastAssistantAfter intentionally read through the primary connection:
-    // this transaction has just released the claim, and the read side must see that view.
-    const commit = () =>
+    // Reads that decide the report run after the buffer barrier and before the terminal
+    // transaction, on the read connection, so they never wait on the writer. The commit
+    // callback only performs the durable writes: release and the outbox row stay atomic
+    // with the terminal event.
+    const before = () =>
       Effect.gen(function* () {
         box.postCommit = { type: "none" }
-        yield* deps.store.release(sessionID, period?.startedSeq)
         const child = yield* deps.store.get(sessionID)
         const parent = child?.parentID ? yield* deps.store.get(child.parentID) : undefined
         if (!child?.parentID || !parent) {
-          if (jobState.mode === "background") {
-            yield* deps.jobs.deleteBackgroundRow(jobState.notificationID)
+          if (jobState.mode === "background")
             box.postCommit = { type: "cleanup", notificationID: jobState.notificationID }
-          }
           return
         }
         const resolved = yield* resolveBody(sessionID, outcome, period?.startedSeq, jobState.mode)
@@ -184,15 +182,26 @@ export const make = (deps: Deps) => {
                 agent: child.agent ?? "subagent",
                 description: child.title ?? "Subagent",
               }
-        const report: Job.SubagentOutboxReport = {
-          notificationID: jobState.mode === "background" ? jobState.notificationID : SessionMessage.ID.create(),
-          recovery: { ...recovery, outstanding: running },
-          status: resolved.status,
-          ...(resolved.status === "completed" ? { output: resolved.body } : { error: resolved.body }),
-          ...(jobState.mode === "background" ? { startedAt: jobState.startedAt } : {}),
+        box.postCommit = {
+          type: "deliver",
+          report: {
+            notificationID: jobState.mode === "background" ? jobState.notificationID : SessionMessage.ID.create(),
+            recovery: { ...recovery, outstanding: running },
+            status: resolved.status,
+            ...(resolved.status === "completed" ? { output: resolved.body } : { error: resolved.body }),
+            ...(jobState.mode === "background" ? { startedAt: jobState.startedAt } : {}),
+          },
         }
-        yield* deps.jobs.recordSubagentReport(report)
-        box.postCommit = { type: "deliver", report }
+      })
+
+    // Runs inside Bus.publish's BEGIN IMMEDIATE transaction: pure flat db.* + Clock only.
+    // Never touch Job's SynchronizedRef or open a nested transaction here.
+    const commit = () =>
+      Effect.gen(function* () {
+        yield* deps.store.release(sessionID, period?.startedSeq)
+        const current = box.postCommit
+        if (current.type === "cleanup") yield* deps.jobs.deleteBackgroundRow(current.notificationID)
+        if (current.type === "deliver") yield* deps.jobs.recordSubagentReport(current.report)
       })
 
     const deliver = Effect.uninterruptible(
@@ -204,7 +213,7 @@ export const make = (deps: Deps) => {
       }),
     )
 
-    return { commit, deliver }
+    return { before, commit, deliver }
   })
 
   return { started, clear, prepare }
