@@ -41,3 +41,4 @@ legal-drafts-private/
 
 # Isolated benchmark binary built by scripts/perf/binary-*.sh; never installed.
 packages/cli/dist-perf/
+packages/cli/dist-after/
