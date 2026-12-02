@@ -182,7 +182,14 @@ export const layer = (options?: Options) =>
       const context = yield* Effect.context<FSUtil.Service | Global.Service | Location.Service>()
       const reloadLock = Semaphore.makeUnsafe(1)
       const updateLock = Semaphore.makeUnsafe(1)
+      // Parsing and canonicalizing a document depends only on its substituted text, which is what a reload
+      // produces before this check. Reuse that result when a file's content did not change, so a reload caused
+      // by another document does not repeat the normalize/decode pass. Only documents that produced no
+      // diagnostics are cached, leaving the per-reload diagnostic logging unchanged.
+      const parsed = new Map<string, Info>()
       const parseInfo = Effect.fn("Config.parseInfo")(function* (text: string, source: string) {
+        const cached = parsed.get(text)
+        if (cached) return cached
         const errors: ParseError[] = []
         const input: unknown = parse(text, errors, { allowTrailingComma: true })
         if (errors.length) {
@@ -208,7 +215,13 @@ export const layer = (options?: Options) =>
         })
         if (result.type === "rejected") return
         const info = Option.getOrUndefined(decodeInfo(result.encoded))
-        if (info) return info
+        if (info) {
+          if (result.diagnostics.length === 0) {
+            if (parsed.size >= 64) parsed.clear()
+            parsed.set(text, info)
+          }
+          return info
+        }
         yield* Effect.logWarning("configuration normalization diagnostic", {
           source,
           path: "$",

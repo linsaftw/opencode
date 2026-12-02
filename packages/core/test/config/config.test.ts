@@ -918,6 +918,53 @@ describe("Config", () => {
     ),
   )
 
+  it.live("reuses a parsed document across reloads until its text changes", () =>
+    Effect.acquireDisposable(Effect.promise(() => tmpdir())).pipe(
+      Effect.flatMap((tmp) => {
+        const global = path.join(tmp.path, "global")
+        const project = path.join(tmp.path, "project")
+        const file = path.join(global, "opencode.json")
+        return Effect.gen(function* () {
+          yield* Effect.promise(async () => {
+            await fs.mkdir(global, { recursive: true })
+            await fs.mkdir(project, { recursive: true })
+            await fs.writeFile(file, JSON.stringify({ shell: "one" }))
+          })
+          const { counter, tracer, settled } = countReloads()
+          yield* Effect.gen(function* () {
+            const config = yield* Config.Service
+            const watcher = yield* Watcher.Test
+            yield* settled
+            const info = (entries: readonly Entry[]) => {
+              const entry = entries.find((entry) => entry.type === "document" && entry.path === file)
+              return entry?.type === "document" ? entry.info : undefined
+            }
+            const first = info(yield* config.entries())
+            expect(first?.shell).toBe("one")
+
+            // An unchanged file is re-read but its decoded document is reused across the reload.
+            const before = counter.reloads
+            yield* watcher.emit({ type: "update", path: file })
+            yield* Effect.sleep("250 millis")
+            expect(counter.reloads).toBeGreaterThan(before)
+            expect(info(yield* config.entries())).toBe(first)
+
+            // Different text invalidates the cached document.
+            yield* Effect.promise(() => fs.writeFile(file, JSON.stringify({ shell: "two" })))
+            yield* watcher.emit({ type: "update", path: file })
+            yield* Effect.sleep("250 millis")
+            const changed = info(yield* config.entries())
+            expect(changed?.shell).toBe("two")
+            expect(changed).not.toBe(first)
+          }).pipe(
+            Effect.provide(testLayer(project, global, project, undefined, Watcher.testLayer)),
+            Effect.withTracer(tracer),
+          )
+        })
+      }),
+    ),
+  )
+
   for (const source of ["file", "content"] as const) {
     it.live(`reloads ${source} config when its symlink target changes under a watched root`, () =>
       withTempDir((tmp) =>
