@@ -4,13 +4,53 @@ import { Provider } from "@opencode/schema/provider"
 import { AbsolutePath, RelativePath } from "../schema.js"
 import { SessionCwdStore } from "./cwd-store.js"
 import { SessionSchema } from "./schema.js"
-import type { SessionTable } from "./sql.js"
+import { SessionTable } from "./sql.js"
 import { PersistedRevert } from "@opencode/schema/session-revert"
 import { Money } from "@opencode/schema/money"
 
 const decodeRevert = Schema.decodeUnknownSync(PersistedRevert)
 
-export function fromRow(row: typeof SessionTable.$inferSelect): SessionSchema.Info {
+/**
+ * The only `session_v2` columns `fromRow` reads. Queries that decode an Info select exactly these,
+ * so the row never carries the legacy `summary_diffs` JSON, `slug`, `version`, `share_url`, the
+ * summary counters, or the execution-claim bookkeeping. `slug` and `version` are write-only for the
+ * projector; the summary columns are a V1 migration artifact.
+ */
+export const columns = {
+  id: SessionTable.id,
+  project_id: SessionTable.project_id,
+  title: SessionTable.title,
+  parent_id: SessionTable.parent_id,
+  fork_session_id: SessionTable.fork_session_id,
+  fork_boundary: SessionTable.fork_boundary,
+  agent: SessionTable.agent,
+  model: SessionTable.model,
+  cost: SessionTable.cost,
+  tokens_input: SessionTable.tokens_input,
+  tokens_output: SessionTable.tokens_output,
+  tokens_reasoning: SessionTable.tokens_reasoning,
+  tokens_cache_read: SessionTable.tokens_cache_read,
+  tokens_cache_write: SessionTable.tokens_cache_write,
+  directory: SessionTable.directory,
+  workspace_id: SessionTable.workspace_id,
+  path: SessionTable.path,
+  metadata: SessionTable.metadata,
+  permission: SessionTable.permission,
+  revert: SessionTable.revert,
+  idle_outcome: SessionTable.idle_outcome,
+  time_created: SessionTable.time_created,
+  time_updated: SessionTable.time_updated,
+  time_busy: SessionTable.time_busy,
+  time_idle: SessionTable.time_idle,
+  time_viewed: SessionTable.time_viewed,
+  time_archived: SessionTable.time_archived,
+}
+
+export type Row = {
+  readonly [K in keyof typeof columns]: (typeof SessionTable.$inferSelect)[K]
+}
+
+export function fromRow(row: Row): SessionSchema.Info {
   return SessionSchema.Info.make({
     id: row.id,
     projectID: row.project_id,

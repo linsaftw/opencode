@@ -14,7 +14,7 @@ import { SessionMessage } from "./message.js"
 import { Session } from "@opencode/schema/session"
 import { SessionMessageTable, SessionTable } from "./sql.js"
 import { SessionInbox } from "./inbox.js"
-import { fromRow } from "./info.js"
+import { columns, fromRow } from "./info.js"
 import { LiveToolMetadata } from "./runner/live-tool-metadata.js"
 
 const ListInputBase = {
@@ -253,7 +253,12 @@ const layer = Layer.effect(
 
     return Service.of({
       get: Effect.fnUntraced(function* (sessionID) {
-        const row = yield* read.select().from(SessionTable).where(eq(SessionTable.id, sessionID)).get().pipe(Effect.orDie)
+        const row = yield* read
+          .select(columns)
+          .from(SessionTable)
+          .where(eq(SessionTable.id, sessionID))
+          .get()
+          .pipe(Effect.orDie)
         return row ? fromRow(row) : undefined
       }),
       list: Effect.fn("SessionStore.list")(function* (input = {}) {
@@ -287,7 +292,7 @@ const layer = Layer.effect(
           )
         }
         const query = read
-          .select()
+          .select(columns)
           .from(SessionTable)
           .where(conditions.length > 0 ? and(...conditions) : undefined)
           .orderBy(

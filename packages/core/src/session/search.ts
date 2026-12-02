@@ -21,6 +21,23 @@ const SNIPPET_CONTEXT = 120
 const TOOL_SUMMARY_INPUT = 120
 const MAX_MATCHES_PER_SESSION = 3
 
+/**
+ * The columns `toSummary` reads. Session list/search never needs the `session_v2` JSON columns
+ * (`summary_diffs`, `metadata`, `permission`, `revert`, `model`, `fork_boundary`) or the token and
+ * timing counters, so list and read paths select only this projection.
+ */
+const summaryColumns = {
+  id: SessionTable.id,
+  title: SessionTable.title,
+  directory: SessionTable.directory,
+  time_created: SessionTable.time_created,
+  time_updated: SessionTable.time_updated,
+  parent_id: SessionTable.parent_id,
+}
+type SummaryRow = {
+  readonly [K in keyof typeof summaryColumns]: (typeof SessionTable.$inferSelect)[K]
+}
+
 const VISIBLE_TYPES = ["user", "assistant", "compaction", "shell", "synthetic", "skill"] as const
 const VISIBLE_WITH_SYSTEM = [...VISIBLE_TYPES, "system"] as const
 
@@ -187,14 +204,7 @@ const listSessions = Effect.fnUntraced(function* (
     subagents: input.sessionID ? true : (input.subagents ?? false),
   })
   const rows = yield* db
-    .select({
-      id: SessionTable.id,
-      title: SessionTable.title,
-      directory: SessionTable.directory,
-      time_created: SessionTable.time_created,
-      time_updated: SessionTable.time_updated,
-      parent_id: SessionTable.parent_id,
-    })
+    .select(summaryColumns)
     .from(SessionTable)
     .where(conditions.length > 0 ? and(...conditions) : undefined)
     .orderBy(desc(SessionTable.time_updated), desc(SessionTable.id))
@@ -267,7 +277,7 @@ const searchSessions = Effect.fnUntraced(function* (
 
   const sessionIDs = Array.from(grouped.keys())
   const sessionMap = new Map(
-    (yield* db.select().from(SessionTable).where(inArray(SessionTable.id, sessionIDs)).all().pipe(Effect.orDie)).map(
+    (yield* db.select(summaryColumns).from(SessionTable).where(inArray(SessionTable.id, sessionIDs)).all().pipe(Effect.orDie)).map(
       (row) => [row.id, row] as const,
     ),
   )
@@ -327,7 +337,7 @@ const readSession = Effect.fnUntraced(function* (
   input: ReadInput,
 ): Effect.fn.Return<ReadOutput, SessionNotFoundError | MessageNotFoundError> {
   const session = yield* db
-    .select()
+    .select(summaryColumns)
     .from(SessionTable)
     .where(eq(SessionTable.id, input.sessionID))
     .get()
@@ -422,7 +432,7 @@ const decodeWindowRows = (db: DatabaseService, rows: ReadonlyArray<typeof Sessio
   ).pipe(Effect.map((decoded): DecodedRow[] => decoded.flat()))
 
 function formatReadOutput(
-  session: typeof SessionTable.$inferSelect,
+  session: SummaryRow,
   rows: ReadonlyArray<DecodedRow>,
   full: boolean,
   older: SessionMessage.ID | undefined,
@@ -540,12 +550,7 @@ function extractIndexedText(message: SessionMessage.MediaInfo) {
   return ""
 }
 
-function toSummary(
-  row: Pick<
-    typeof SessionTable.$inferSelect,
-    "id" | "title" | "directory" | "time_created" | "time_updated" | "parent_id"
-  >,
-): SessionSummary {
+function toSummary(row: SummaryRow): SessionSummary {
   const summary: {
     sessionID: Session.ID
     title: string
