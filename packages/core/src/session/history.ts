@@ -262,20 +262,23 @@ type DecodedEntry = { readonly seq: number; readonly message: SessionMessage.Inf
 type DecodedRow = { readonly key: string; readonly entry: DecodedEntry }
 
 /**
- * Decoded rows per Session, keyed by message ID and validated by the row's serialized type and data.
+ * Decoded rows per Database and Session, keyed by message ID and validated by the row's serialized type and data.
  * Rows are updated in place (projector), so a match requires identical content; a match implies an
  * identical decode. Each read replaces its Session's map, so rows outside the read window are dropped.
- * Only the most recently read Sessions are retained.
+ * The outer WeakMap keys by database object, so identical Session IDs in two databases never share decodes.
+ * Only the most recently read Sessions of each database are retained.
  */
-const decodedRows = new Map<SessionSchema.ID, Map<string, DecodedRow>>()
+const decodedRows = new WeakMap<object, Map<SessionSchema.ID, Map<string, DecodedRow>>>()
 const decodedSessionLimit = 32
 
-const rememberDecodedRows = (sessionID: SessionSchema.ID, next: Map<string, DecodedRow>) => {
-  decodedRows.delete(sessionID)
-  decodedRows.set(sessionID, next)
-  if (decodedRows.size <= decodedSessionLimit) return
-  const oldest = decodedRows.keys().next()
-  if (!oldest.done) decodedRows.delete(oldest.value)
+const rememberDecodedRows = (db: object, sessionID: SessionSchema.ID, next: Map<string, DecodedRow>) => {
+  const sessions = decodedRows.get(db) ?? new Map<SessionSchema.ID, Map<string, DecodedRow>>()
+  decodedRows.set(db, sessions)
+  sessions.delete(sessionID)
+  sessions.set(sessionID, next)
+  if (sessions.size <= decodedSessionLimit) return
+  const oldest = sessions.keys().next()
+  if (!oldest.done) sessions.delete(oldest.value)
 }
 
 const messageEntries = Effect.fnUntraced(function* (
@@ -316,7 +319,7 @@ const messageEntries = Effect.fnUntraced(function* (
     db,
     rows.flatMap((row) => (row.type === "assistant" ? [row.id] : [])),
   )
-  const previous = decodedRows.get(sessionID)
+  const previous = decodedRows.get(db)?.get(sessionID)
   const next = new Map<string, DecodedRow>()
   // A row's stored text plus its part text is the whole content its decode depends on: blob bytes are immutable and
   // keyed by hash, so a matching key means an identical cached decode, and only misses are parsed and hydrated.
@@ -361,7 +364,7 @@ const messageEntries = Effect.fnUntraced(function* (
       decoded[index] = entry
     }
   }
-  rememberDecodedRows(sessionID, next)
+  rememberDecodedRows(db, sessionID, next)
   // Every row is either a hit or a decoded miss, so the array is dense.
   const complete = decoded as ReadonlyArray<DecodedEntry>
   // A window that cannot replay leaves nothing to start from, so read from the compaction before it.

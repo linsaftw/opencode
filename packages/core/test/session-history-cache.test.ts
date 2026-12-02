@@ -1,4 +1,4 @@
-import { expect } from "bun:test"
+import { expect, test } from "bun:test"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -13,12 +13,13 @@ import { InstructionState } from "@opencode/core/session/instruction-state"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionProjector } from "@opencode/core/session/projector"
 import { SessionSchema } from "@opencode/core/session/schema"
-import { SessionMessageTable } from "@opencode/core/session/sql"
+import { SessionMessageTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { asc, eq, sql } from "drizzle-orm"
-import { Effect, Schema } from "effect"
+import { Context, Effect, Layer, Schema } from "effect"
 import { testEffect } from "./lib/effect"
+import { TestDatabase } from "./lib/database"
 
 const sessionID = SessionSchema.ID.make("ses_history_cache")
 
@@ -121,6 +122,7 @@ it.effect("cached history matches uncached decode across prompts, compaction, ed
 )
 
 // Scoped cost probe: warm (fully cached) history reads at two sizes show how per-step cost grows with N.
+
 it.effect("warm history read cost per step at 50 and 500 messages", () =>
   Effect.gen(function* () {
     const s = yield* setup
@@ -140,3 +142,53 @@ it.effect("warm history read cost per step at 50 and 500 messages", () =>
   }),
   { timeout: 60_000 },
 )
+
+// The decoded-row cache keys by database as well as Session, so reading a second database with the same Session
+// ID must not evict the first database's decodes: returning to the first database reuses its decoded messages by
+// identity instead of decoding them again.
+test("decoded history cache keeps each database's decodes when Session IDs collide", async () => {
+  const seed = (db: Database.Interface["db"], directory: AbsolutePath, text: string) =>
+    Effect.gen(function* () {
+      yield* db
+        .insert(ProjectTable)
+        .values({ id: Project.ID.global, worktree: directory, sandboxes: [] })
+        .onConflictDoNothing()
+        .run()
+      yield* db
+        .insert(SessionTable)
+        .values({
+          id: sessionID,
+          project_id: Project.ID.global,
+          slug: "leak",
+          directory,
+          title: "leak",
+          version: "test",
+        })
+        .run()
+      yield* db
+        .run(
+          sql`insert into session_message (id, session_id, type, seq, time_created, time_updated, data)
+              values ('msg_leak', ${sessionID}, 'user', 1, 0, 0, ${JSON.stringify({ text, time: { created: 0 } })})`,
+        )
+    })
+  const read = (db: Database.Interface["db"]) =>
+    SessionHistory.load(db, sessionID, "latest").pipe(Effect.map((history) => history[0]))
+
+  const { first, second, again } = await Effect.gen(function* () {
+    const left = Context.get(yield* Layer.build(TestDatabase.layer), Database.Service).db
+    const right = Context.get(yield* Layer.build(TestDatabase.layer), Database.Service).db
+    yield* seed(left, AbsolutePath.make("/first"), "first database")
+    yield* seed(right, AbsolutePath.make("/second"), "second database")
+    const first = yield* read(left)
+    const second = yield* read(right)
+    const again = yield* read(left)
+    return { first, second, again }
+  }).pipe(Effect.scoped, Effect.runPromise)
+  expect(first?.type === "user" && first.text).toBe("first database")
+  expect(second?.type === "user" && second.text).toBe("second database")
+  // Baseline (session-only key) evicts the first database's map on the second read, so this identity check fails.
+  expect(again).toBe(first)
+})
+
+
+
