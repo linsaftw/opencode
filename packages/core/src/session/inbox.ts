@@ -195,11 +195,12 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
     readonly sessionID: SessionSchema.ID
     readonly item: Item & { readonly type: Type }
   }) {
-    const existing = yield* reconcile({ ...request, type: request.item.type, delivery: request.item.delivery })
-    if (existing !== undefined) return existing
     // Admission must stay synchronous. The SQLite event sequence allocated under the writer lock is
     // the only total order shared with later durable events across processes; a side journal or buffer
     // could not be replayed before a causally dependent event and would lose the prompt on a crash.
+    //
+    // The happy path publishes directly: the projection already rejects a duplicate message or inbox
+    // row inside the same transaction, so the idempotency lookups only run after that conflict.
     const admitted = yield* bus
       .publish(SessionEvent.InboxEnqueued, {
         inboxID: request.id,
@@ -217,7 +218,7 @@ export const make = Effect.fn("SessionInbox.make")(function* () {
         ),
         Effect.catchDefect((defect) =>
           defect instanceof LifecycleConflict
-            ? find(db, request.id).pipe(
+            ? reconcile({ ...request, type: request.item.type, delivery: request.item.delivery }).pipe(
                 Effect.flatMap((stored) => (stored === undefined ? Effect.fail(defect) : Effect.succeed(stored))),
               )
             : Effect.die(defect),

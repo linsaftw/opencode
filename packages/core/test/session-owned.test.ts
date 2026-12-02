@@ -962,6 +962,53 @@ describe("SessionInbox command contracts", () => {
     }),
   )
 
+  it.live("returns a duplicate admission without adding an inbox event", () =>
+    Effect.gen(function* () {
+      const fixture = yield* setup()
+      const admission = yield* SessionInbox.Service
+      const inboxEvents = () =>
+        fixture.db
+          .select({ type: EventTable.type, seq: EventTable.seq })
+          .from(EventTable)
+          .where(eq(EventTable.aggregate_id, sessionID))
+          .orderBy(EventTable.seq)
+          .all()
+          .pipe(
+            Effect.orDie,
+            Effect.map((rows) => rows.filter((row) => row.type.startsWith("session.inbox."))),
+          )
+
+      const original = yield* admission.admit({
+        id: SessionMessage.ID.create(),
+        sessionID,
+        item: { type: "user", payload: { text: "Original" }, delivery: "steer" },
+      })
+      const pending = yield* inboxEvents()
+
+      // A repeated admission now reconciles after the projection's conflict instead of
+      // looking up the inbox before publishing; it must not add an event or burn a sequence.
+      expect(
+        yield* admission.admit({
+          id: original.id,
+          sessionID,
+          item: { type: "user", payload: { text: "Retry" }, delivery: "queue" },
+        }),
+      ).toMatchObject({ id: original.id, payload: original.payload })
+      expect(yield* inboxEvents()).toEqual(pending)
+
+      yield* SessionInbox.promote(fixture.db, fixture.bus, sessionID, "steer")
+      const delivered = yield* inboxEvents()
+      expect(
+        yield* admission.admit({
+          id: original.id,
+          sessionID,
+          item: { type: "user", payload: { text: "Retry after delivery" }, delivery: "queue" },
+        }),
+      ).toMatchObject({ id: original.id, payload: original.payload })
+      expect(yield* inboxEvents()).toEqual(delivered)
+    }),
+  )
+
   it.live("checks the winner of concurrent admissions before returning it", () =>
     Effect.gen(function* () {
       const fixture = yield* setup()

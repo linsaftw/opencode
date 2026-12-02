@@ -335,6 +335,7 @@ export function configured(options?: Options) {
         )
 
         function commitDurableEvent<E = never>(
+          aggregateID: string,
           definition: Event.DurableDefinition,
           event: Event.Payload,
           input?: {
@@ -347,14 +348,18 @@ export function configured(options?: Options) {
         ) {
           return Effect.gen(function* () {
             const durable = definition.durable
-            const aggregateID = yield* requireAggregateID(event.type, durable.aggregate, event.data)
-            if (input && input.aggregateID !== aggregateID) {
-              yield* Effect.die(
-                new InvalidDurableEventError({
-                  type: event.type,
-                  message: `Aggregate mismatch: expected ${input.aggregateID}, got ${aggregateID}`,
-                }),
-              )
+            // A replay envelope carries its aggregate; the payload must still name the same one.
+            // Live publishes pass the aggregate derived from the payload, so they skip this check.
+            if (input) {
+              const payloadAggregateID = yield* requireAggregateID(event.type, durable.aggregate, event.data)
+              if (input.aggregateID !== payloadAggregateID) {
+                yield* Effect.die(
+                  new InvalidDurableEventError({
+                    type: event.type,
+                    message: `Aggregate mismatch: expected ${input.aggregateID}, got ${payloadAggregateID}`,
+                  }),
+                )
+              }
             }
             const list = projectors.get(versionedType(definition.type, durable.version)) ?? []
             return yield* Effect.uninterruptible(
@@ -525,11 +530,20 @@ export function configured(options?: Options) {
               const aggregateID = yield* requireAggregateID(event.type, definition.durable.aggregate, event.data)
               // A synchronous durable event must not overtake buffered events for the same
               // aggregate; flush them first so sequence order matches publication order.
-              if (typeof (event.data as { sessionID?: unknown }).sessionID === "string")
+              if (
+                typeof (event.data as { sessionID?: unknown }).sessionID === "string" &&
+                buffer.pending(aggregateID).count > 0
+              )
                 yield* buffer.barrier(aggregateID)
               return yield* durableLocks.withLock(aggregateID)(
                 Effect.gen(function* () {
-                  const committed = yield* commitDurableEvent(definition, event as Event.Payload, undefined, commit)
+                  const committed = yield* commitDurableEvent(
+                    aggregateID,
+                    definition,
+                    event as Event.Payload,
+                    undefined,
+                    commit,
+                  )
                   if (!committed) return event
                   event = committed.event as Event.Payload<D>
                   yield* notify(event as Event.Payload, true)
@@ -923,7 +937,7 @@ export function configured(options?: Options) {
                   type: definition.type,
                   data: decodeStoredData(definition, event.data),
                 } as Event.Payload
-                const committed = yield* commitDurableEvent(definition, payload, {
+                const committed = yield* commitDurableEvent(event.aggregateID, definition, payload, {
                   seq: event.seq,
                   aggregateID: event.aggregateID,
                   ownerID: options?.ownerID,
