@@ -59,10 +59,27 @@ benchmark artifact only; it is not installed and does not replace any executable
 | 10.0% | `lifecycle` | `packages/cli/src/run/noninteractive.ts:210` |
 | 5.5% | `requestOptions` | `packages/cli/src/session-target.ts:212` |
 
-Roughly **48% of source boot CPU is log-file I/O** through `Logger.toFile` -> `batched` ->
-`logFile.writeAll`, and about **12.6% is the client SSE fan-out loop**. Both are production paths, not
-harness-only code, so they are worth attacking; the sizes above are source-run shares and will shift
-in the compiled binary.
+## Retraction: that table is not a CPU composition
+
+The shares above were **wrong** and must not be used to choose work. A paired follow-up test measured
+boot and a full turn with `OPENCODE_LOG_LEVEL=INFO` versus `ERROR`, ten and six alternating pairs:
+
+| mode | INFO median cpu s | ERROR median cpu s | paired delta |
+|---|---|---|---|
+| idle boot | 2.29 | 2.18 | +0.065 median, sign flips in 5/10 pairs |
+| full turn | 4.89 | 4.73 | +0.238 mean, 2/6 negative |
+
+A bare boot emits **four** log lines, **562 bytes** total. `/proc/<pid>/io` is byte-identical between
+INFO and ERROR (`wchar` 14.5 MB, `syscw` 1686), so the write volume is database pages, not logging.
+
+The cause of the bogus shares: in a 3833 ms profile, **three samples over 400 ms carried 61% of
+weighted time**, and each top "frame" in the table above is a **single sample**. `writeAllChunk`
+appears once, during one 930 ms gap. Those are profiler or scheduler stalls, not accumulated self
+time.
+
+The real visible owners after discarding gap samples are module `require`, models.dev catalog
+rebuild, and a **~1.2 s `SqliteClient.all` schema-bootstrap stall** that also appears at
+`OPENCODE_LOG_LEVEL=ERROR`.
 
 ## Correctness finding
 
