@@ -143,6 +143,9 @@ export const { use: useSessionTabs, provider: SessionTabsProvider } = createSimp
         route.data.type === "session" && route.data.sessionID !== "dummy" ? route.data.sessionID : undefined,
       keep: () => (enabled() ? state().tabs.map((tab) => tab.sessionID) : []),
       limit: 3,
+      // Tab count bounds how many transcripts stay loaded, not how large they are; a single session with a huge tool
+      // result could pin unbounded memory. Never drops a tab, the viewed session, a running turn or pending input.
+      bytes: 128 * 1024 * 1024,
     })
     const newTab = createMemo((open = false) => {
       if (route.data.type === "home") return true

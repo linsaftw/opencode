@@ -255,6 +255,10 @@ function createServerController(
           )
         : data.session.list().map((session) => session.id),
     limit: 3,
+    // Count alone says nothing about size: one session holding a 50 MB tool result was pinned while small ones were
+    // dropped. This approximate retained-history budget evicts least-recently-used roots until it holds, never an open
+    // tab, the viewed session, a running turn or pending input.
+    bytes: 128 * 1024 * 1024,
   })
 
   const sync = createServerSyncContext(sdk, data)

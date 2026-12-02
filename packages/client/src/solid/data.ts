@@ -427,6 +427,21 @@ export function createData(config: CreateDataInput) {
     Object.values(store.session.info).toSorted((a, b) => b.time.updated - a.time.updated),
   )
   const messageIndex = new Map<string, Map<string, number>>()
+  // Approximate retained size per session's loaded history, kept at page boundaries (sync, older page, eviction) so
+  // retention can bound memory without walking a transcript on every effect. Live deltas that mutate a row in place are
+  // not recounted here: they only grow the active session, which retention never evicts, and the next sync recounts.
+  const messageBytes = new Map<string, number>()
+  // Per-object size cache so a re-read that reuses message identity (reconcile) does not serialize it again.
+  const messageSizes = new WeakMap<SessionMessageInfo, number>()
+  function estimateBytes(message: SessionMessageInfo) {
+    const cached = messageSizes.get(message)
+    if (cached !== undefined) return cached
+    const size = JSON.stringify(message).length
+    messageSizes.set(message, size)
+    return size
+  }
+  const totalBytes = (messages: SessionMessageInfo[]) =>
+    messages.reduce((total, message) => total + estimateBytes(message), 0)
   // Sessions whose transcript starts at a known place in the server's: a page read, or the session's creation.
   // Only these keep their older pages when the newest page is read again. A transcript that events alone built
   // has no cursor to the messages before it.
@@ -757,6 +772,7 @@ export function createData(config: CreateDataInput) {
     const messages = store.session.message[sessionID]?.filter((item) => outbox.has(item.id)) ?? []
     messageIndex.delete(sessionID)
     if (messages.length) messageIndex.set(sessionID, new Map(messages.map((item, index) => [item.id, index])))
+    messageBytes.set(sessionID, totalBytes(messages))
     setStore(
       "session",
       produce((draft) => {
@@ -805,6 +821,7 @@ export function createData(config: CreateDataInput) {
     removeJobTree(sessionID)
     store.session.pending[sessionID]?.forEach((item) => outbox.delete(item.id))
     messageIndex.delete(sessionID)
+    messageBytes.delete(sessionID)
     anchored.delete(sessionID)
     stranded.delete(sessionID)
     sync.invalidate(`session:${sessionID}`)
@@ -2095,6 +2112,10 @@ export function createData(config: CreateDataInput) {
         list(sessionID: string) {
           return store.session.message[sessionID] ?? []
         },
+        /** O(1) approximate retained size of this session's loaded history, maintained at page boundaries. */
+        bytes(sessionID: string) {
+          return messageBytes.get(sessionID) ?? 0
+        },
         get(sessionID: string, messageID: string) {
           const messages = store.session.message[sessionID]
           const position = messageIndex.get(sessionID)?.get(messageID)
@@ -2189,6 +2210,7 @@ export function createData(config: CreateDataInput) {
               anchored.add(sessionID)
               stranded.delete(sessionID)
               messageIndex.set(sessionID, new Map(messages.map((message, index) => [message.id, index])))
+              messageBytes.set(sessionID, totalBytes(messages))
               setStore("session", "message", sessionID, reconcile(messages))
               // Kept pages keep the cursor to the page before them.
               if (!kept) setStore("session", "messageCursor", sessionID, pages.at(-1)?.cursor.next ?? undefined)
@@ -2252,10 +2274,12 @@ export function createData(config: CreateDataInput) {
             // A jump through history publishes once, not once per page of offscreen messages.
             const existing = store.session.message[sessionID] ?? []
             const ids = new Set(existing.map((item) => item.id))
-            const messages = [...fetched.reverse().filter((item) => !ids.has(item.id)), ...existing]
+            const prepended = fetched.reverse().filter((item) => !ids.has(item.id))
+            const messages = [...prepended, ...existing]
             batch(() => {
               options?.beforePublish?.()
               messageIndex.set(sessionID, new Map(messages.map((item, position) => [item.id, position])))
+              messageBytes.set(sessionID, (messageBytes.get(sessionID) ?? 0) + totalBytes(prepended))
               setStore("session", "message", sessionID, reconcile(messages))
               setStore("session", "messageCursor", sessionID, next)
             })
