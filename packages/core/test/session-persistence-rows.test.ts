@@ -19,7 +19,7 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionProjector } from "@opencode/core/session/projector"
-import { SessionMessageTable } from "@opencode/core/session/sql"
+import { SessionMessageTable, SessionPartTable } from "@opencode/core/session/sql"
 import { Money } from "@opencode/schema/money"
 import { testEffect } from "./lib/effect"
 
@@ -290,39 +290,14 @@ describe("session persistence rows", () => {
         { id: secondAssistantID, session_id: sessionID, type: "assistant", seq: 18, time_created: 18000 },
         { id: interruptedIdleID, session_id: sessionID, type: "idle", seq: 19, time_created: 19000 },
       ])
+      // Assistant parts are stored as session_part rows (the default write path), so the message row keeps an
+      // empty content envelope; the part rows below carry the content itself.
       expect(rows.map((row) => row.data)).toEqual([
         { text: "hello", time: { created: 3000 } },
         {
           agent: build,
           model,
-          content: [
-            { type: "text", text: "Hello" },
-            { type: "reasoning", text: "Think", time: { created: 7000, completed: 8000 } },
-            {
-              type: "tool",
-              id: "tool_1",
-              name: "read",
-              executed: true,
-              time: { created: 9000, ran: 11000, completed: 12000 },
-              state: {
-                status: "completed",
-                input: { path: "a.ts" },
-                content: [{ type: "text", text: "read ok" }],
-              },
-            },
-            {
-              type: "tool",
-              id: "tool_2",
-              name: "bash",
-              executed: true,
-              time: { created: 13000, ran: 15000, completed: 16000 },
-              state: {
-                status: "error",
-                error: { type: "tool.error", message: "command failed" },
-                input: { command: "false" },
-              },
-            },
-          ],
+          content: [],
           cost: 0.25,
           finish: "stop",
           tokens: { input: 10, output: 4, reasoning: 2, cache: { read: 3, write: 1 } },
@@ -333,7 +308,57 @@ describe("session persistence rows", () => {
         { outcome: "interrupted", time: { created: 19000 } },
       ])
 
-      // There is no session_part table in the current event-sourced schema.
+      const parts = yield* db
+        .select({ message_id: SessionPartTable.message_id, ordinal: SessionPartTable.ordinal, data: SessionPartTable.data })
+        .from(SessionPartTable)
+        .where(eq(SessionPartTable.session_id, sessionID))
+        .orderBy(asc(SessionPartTable.message_id), asc(SessionPartTable.ordinal))
+        .all()
+      expect(parts).toEqual([
+        {
+          message_id: firstAssistantID,
+          ordinal: 0,
+          data: { type: "text", text: "Hello" },
+        },
+        {
+          message_id: firstAssistantID,
+          ordinal: 1,
+          data: { type: "reasoning", text: "Think", time: { created: 7000, completed: 8000 } },
+        },
+        {
+          message_id: firstAssistantID,
+          ordinal: 2,
+          data: {
+            type: "tool",
+            id: "tool_1",
+            name: "read",
+            executed: true,
+            time: { created: 9000, ran: 11000, completed: 12000 },
+            state: {
+              status: "completed",
+              input: { path: "a.ts" },
+              content: [{ type: "text", text: "read ok" }],
+            },
+          },
+        },
+        {
+          message_id: firstAssistantID,
+          ordinal: 3,
+          data: {
+            type: "tool",
+            id: "tool_2",
+            name: "bash",
+            executed: true,
+            time: { created: 13000, ran: 15000, completed: 16000 },
+            state: {
+              status: "error",
+              error: { type: "tool.error", message: "command failed" },
+              input: { command: "false" },
+            },
+          },
+        },
+      ])
+
       expect(yield* db.select().from(EventSequenceTable).orderBy(asc(EventSequenceTable.aggregate_id)).all()).toEqual([
         { aggregate_id: sessionID, seq: 19, owner_id: null },
       ])
