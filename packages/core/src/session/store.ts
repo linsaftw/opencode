@@ -88,7 +88,7 @@ export interface Interface {
    * down mid-turn.
    */
   readonly claim: (sessionID: Session.ID) => Effect.Effect<void>
-  /** Releases the claim and resets resume accounting. Terminal events call this on commit. */
+  /** Releases the claim and resets resume accounting. Terminal events call this on commit. The notice marker is kept. */
   readonly release: (sessionID: Session.ID, wakeThroughSeq?: number) => Effect.Effect<void>
   /**
    * Release abandoned claims when the child's parent was deleted.
@@ -96,9 +96,19 @@ export interface Interface {
   readonly releaseOrphanedChildClaims: () => Effect.Effect<void>
   /**
    * Durably counts one more resume of an orphaned claim, returning the new
-   * total — or undefined when the Session no longer exists.
+   * total and the claim generation it counted — or undefined when the Session
+   * no longer exists.
    */
-  readonly countResume: (sessionID: Session.ID) => Effect.Effect<number | undefined>
+  readonly countResume: (
+    sessionID: Session.ID,
+  ) => Effect.Effect<{ readonly attempts: number; readonly claim: number | null } | undefined>
+  /**
+   * Claims the continuation notice for a stopped run's claim generation,
+   * returning true for the caller that must publish it and false when that
+   * generation was already noticed. The marker outlives {@link release} so a
+   * run whose counter resets is never continued twice.
+   */
+  readonly markResumeNotice: (sessionID: Session.ID, claim: number) => Effect.Effect<boolean>
 }
 
 export class Service extends Context.Service<Service, Interface>()("@opencode/SessionStore") {}
@@ -277,10 +287,12 @@ const layer = Layer.effect(
         // The null guard makes re-claiming a still-claimed Session a zero-row
         // no-op (a resumed turn re-claims through the same started hook).
         // Claim bookkeeping never counts as user activity: time_updated is
-        // pinned so session ordering only moves on real changes.
+        // pinned so session ordering only moves on real changes. A new claim is
+        // a new generation, so it drops the continuation marker of the previous
+        // one; a resumed turn keeps its claim and therefore its marker.
         yield* db
           .update(SessionTable)
-          .set({ time_suspended: Date.now(), time_updated: sql`${SessionTable.time_updated}` })
+          .set({ time_suspended: Date.now(), resume_notice: null, time_updated: sql`${SessionTable.time_updated}` })
           .where(and(eq(SessionTable.id, sessionID), isNull(SessionTable.time_suspended)))
           .run()
           .pipe(Effect.orDie)
@@ -317,10 +329,26 @@ const layer = Layer.effect(
             time_updated: sql`${SessionTable.time_updated}`,
           })
           .where(eq(SessionTable.id, sessionID))
-          .returning({ attempts: SessionTable.resume_attempts })
+          .returning({ attempts: SessionTable.resume_attempts, claim: SessionTable.time_suspended })
           .get()
           .pipe(Effect.orDie)
-        return row?.attempts
+        return row
+      }),
+      markResumeNotice: Effect.fn("SessionStore.markResumeNotice")(function* (sessionID, claim) {
+        const row = yield* db
+          .update(SessionTable)
+          .set({ resume_notice: claim, time_updated: sql`${SessionTable.time_updated}` })
+          .where(
+            and(
+              eq(SessionTable.id, sessionID),
+              eq(SessionTable.time_suspended, claim),
+              or(isNull(SessionTable.resume_notice), sql`${SessionTable.resume_notice} != ${claim}`),
+            ),
+          )
+          .returning({ id: SessionTable.id })
+          .get()
+          .pipe(Effect.orDie)
+        return row !== undefined
       }),
     })
   }),

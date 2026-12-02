@@ -103,9 +103,9 @@ export const layer = (options?: Options) =>
       const prepareResume = Effect.fnUntraced(function* (sessionID: SessionSchema.ID) {
         // Durable before the resume runs, so a crash inside the resumed turn is
         // counted by the next sweep and the budget cannot be dodged.
-        const attempts = yield* store.countResume(sessionID)
-        if (attempts === undefined) return false
-        if (attempts > maxAttempts) {
+        const accounting = yield* store.countResume(sessionID)
+        if (accounting === undefined) return false
+        if (accounting.attempts > maxAttempts) {
           // Terminalize instead: the release hook clears the claim and resets the
           // counter atomically with the terminal event.
           yield* bus.publish(
@@ -115,12 +115,19 @@ export const layer = (options?: Options) =>
           )
           return false
         }
-        yield* bus.publish(SessionEvent.Synthetic, {
-          sessionID,
-          text: CONTINUE_AFTER_SERVER_RESTART,
-          description: "Continuing after restart",
-          metadata: { notice: "restart" },
-        })
+        // One continuation per interrupted run, not per restart or reconnect. The
+        // claim is the run's generation: it is written at turn start and cleared
+        // only by a terminal, so sweeps against the same claim belong to the same
+        // run (a crash-looping process, another server sharing the database, or a
+        // reconnect-driven boot). The notice marker outlives a counter reset, so
+        // only a new claim generation may append a new continuation.
+        if (accounting.claim !== null && (yield* store.markResumeNotice(sessionID, accounting.claim)))
+          yield* bus.publish(SessionEvent.Synthetic, {
+            sessionID,
+            text: CONTINUE_AFTER_SERVER_RESTART,
+            description: "Continuing after restart",
+            metadata: { notice: "restart" },
+          })
         return true
       })
 

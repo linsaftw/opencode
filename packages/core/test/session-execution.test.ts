@@ -23,6 +23,7 @@ import { SessionEvent } from "@opencode/core/session/event"
 import { SessionInbox } from "@opencode/core/session/inbox"
 import { SessionMessage } from "@opencode/core/session/message"
 import { SessionRunner } from "@opencode/core/session/runner/index"
+import { SessionRunnerModel } from "@opencode/core/session/runner/model"
 import { SessionInboxTable, SessionTable } from "@opencode/core/session/sql"
 import { SessionStore } from "@opencode/core/session/store"
 import { Shell } from "@opencode/core/shell"
@@ -438,6 +439,166 @@ describe("SessionExecution lifecycle", () => {
       yield* restart.resumeSuspendedSessions
       expect(drained.length).toBe(2)
       expect(continued.length).toBe(2)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("resumes an interrupted run once and appends one continuation across repeated sweeps", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const bus = yield* Bus.Service
+      const sessionID = Session.ID.make("ses_resume_repeated_sweep")
+      yield* seedSessions(database, [sessionID], { time_suspended: Date.now() })
+
+      const drained: Session.ID[] = []
+      const started = yield* Deferred.make<void>()
+      const continued: SessionEvent.Synthetic[] = []
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      yield* bus.project(SessionEvent.Synthetic, (event) => Effect.sync(() => void continued.push(event)))
+      const context = yield* buildExecution(scope, ({ sessionID: id }) =>
+        Effect.sync(() => void drained.push(id)).pipe(Effect.andThen(Deferred.succeed(started, undefined)), Effect.andThen(Effect.never)),
+      )
+      const restart = Context.get(context, SessionRestart.Service)
+
+      yield* restart.resumeSuspendedSessions
+      yield* Deferred.await(started)
+      // Reconnects and repeated boots run the sweep again while the resumed turn
+      // still owns its claim. Neither may resume it twice nor continue twice.
+      yield* restart.resumeSuspendedSessions
+      yield* restart.resumeSuspendedSessions
+
+      expect(drained).toEqual([sessionID])
+      expect(continued).toHaveLength(1)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("appends no second continuation when another server boots over the same interrupted run", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const sessionID = Session.ID.make("ses_resume_second_boot")
+      yield* seedSessions(database, [sessionID], { time_suspended: Date.now() })
+
+      const started = yield* Deferred.make<void>()
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const drain = () => Deferred.succeed(started, undefined).pipe(Effect.andThen(Effect.never))
+      const first = yield* buildExecution(scope, drain)
+      yield* Context.get(first, SessionRestart.Service).resumeSuspendedSessions
+      yield* Deferred.await(started)
+
+      // A second server process shares the database and sees the same claim. The
+      // claim is still the original run, so it must not add another notice.
+      const second = yield* buildExecution(scope, drain)
+      yield* Context.get(second, SessionRestart.Service).resumeSuspendedSessions
+
+      const notices = (yield* store.context(sessionID)).filter(
+        (message) => message.type === "synthetic" && message.description === "Continuing after restart",
+      )
+      expect(notices).toHaveLength(1)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("appends no second continuation after a failed resume resets the counter on the same claim", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const sessionID = Session.ID.make("ses_resume_failed_then_swept")
+      const claim = Date.now()
+      yield* seedSessions(database, [sessionID], { time_suspended: claim })
+
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      const started = yield* Deferred.make<void>()
+      const failed = yield* buildExecution(scope, ({ sessionID: id }) =>
+        Deferred.succeed(started, undefined).pipe(
+          Effect.andThen(Effect.fail(new SessionRunnerModel.ModelNotSelectedError({ sessionID: id }))),
+        ),
+      )
+      const execution = Context.get(failed, SessionExecution.Service)
+      yield* Context.get(failed, SessionRestart.Service).resumeSuspendedSessions
+      yield* Deferred.await(started)
+      yield* execution.awaitIdle(sessionID)
+
+      // The failed terminal released the claim and reset resume_attempts to 0,
+      // while the notice marker keeps the run's generation.
+      expect(yield* attempts(database, sessionID)).toBe(0)
+      expect((yield* claims(database))[sessionID]).toBe(false)
+      // The same stopped run appears claimed again (a process that died before
+      // its release settled). The next sweep counts attempt 1 again, but the run
+      // was already continued, so it must not append another notice.
+      yield* database.db
+        .update(SessionTable)
+        .set({ time_suspended: claim })
+        .where(eq(SessionTable.id, sessionID))
+        .run()
+        .pipe(Effect.orDie)
+      const restarted = yield* buildExecution(scope, () => Effect.void)
+      yield* Context.get(restarted, SessionRestart.Service).resumeSuspendedSessions
+      yield* Context.get(restarted, SessionExecution.Service).awaitIdle(sessionID)
+
+      const notices = (yield* store.context(sessionID)).filter(
+        (message) => message.type === "synthetic" && message.description === "Continuing after restart",
+      )
+      expect(notices).toHaveLength(1)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("admits one continuation when two servers sweep the same claim concurrently", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const bus = yield* Bus.Service
+      const sessionID = Session.ID.make("ses_resume_concurrent_sweeps")
+      yield* seedSessions(database, [sessionID], { time_suspended: Date.now() })
+
+      const continued: SessionEvent.Synthetic[] = []
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      yield* bus.project(SessionEvent.Synthetic, (event) => Effect.sync(() => void continued.push(event)))
+      const drain = () => Effect.never
+      const first = yield* buildExecution(scope, drain)
+      const second = yield* buildExecution(scope, drain)
+
+      yield* Effect.all(
+        [
+          Context.get(first, SessionRestart.Service).resumeSuspendedSessions,
+          Context.get(second, SessionRestart.Service).resumeSuspendedSessions,
+        ],
+        { concurrency: "unbounded", discard: true },
+      )
+
+      expect(continued).toHaveLength(1)
+      expect((yield* store.context(sessionID)).filter((message) => message.type === "synthetic")).toHaveLength(1)
+      yield* Scope.close(scope, Exit.void)
+    }),
+  )
+
+  it.effect("appends no continuation after a clean restart with no interrupted run", () =>
+    Effect.gen(function* () {
+      const database = yield* Database.Service
+      const store = yield* SessionStore.Service
+      const bus = yield* Bus.Service
+      const sessionID = Session.ID.make("ses_resume_clean_restart")
+      yield* seedSessions(database, [sessionID])
+
+      const continued: SessionEvent.Synthetic[] = []
+      const drained: Session.ID[] = []
+      const scope = yield* Scope.make()
+      yield* Effect.addFinalizer(() => Scope.close(scope, Exit.void))
+      yield* bus.project(SessionEvent.Synthetic, (event) => Effect.sync(() => void continued.push(event)))
+      const context = yield* buildExecution(scope, ({ sessionID: id }) =>
+        Effect.sync(() => void drained.push(id)),
+      )
+      yield* Context.get(context, SessionRestart.Service).resumeSuspendedSessions
+
+      expect(drained).toEqual([])
+      expect(continued).toEqual([])
+      expect((yield* store.context(sessionID)).filter((message) => message.type === "synthetic")).toEqual([])
       yield* Scope.close(scope, Exit.void)
     }),
   )

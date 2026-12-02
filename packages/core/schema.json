@@ -1,8 +1,8 @@
 {
   "version": "7",
   "dialect": "sqlite",
-  "id": "d5c53a68-3b66-446e-a262-948aaaca20c5",
-  "prevIds": ["9993495d-1c55-4cdd-90c1-ff5d322d21bd", "ac9f2868-e371-4a58-be76-42ce00b06cb5"],
+  "id": "bdb0308a-3afd-4a0b-9944-ef026dbac939",
+  "prevIds": ["d5c53a68-3b66-446e-a262-948aaaca20c5"],
   "ddl": [
     {
       "name": "account_state",
@@ -2085,6 +2085,16 @@
       "default": "0",
       "generated": null,
       "name": "resume_attempts",
+      "entityType": "columns",
+      "table": "session_v2"
+    },
+    {
+      "type": "integer",
+      "notNull": false,
+      "autoincrement": false,
+      "default": null,
+      "generated": null,
+      "name": "resume_notice",
       "entityType": "columns",
       "table": "session_v2"
     },

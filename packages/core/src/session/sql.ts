@@ -72,6 +72,8 @@ export const SessionTable = sqliteTable(
     /** The execution claim timestamp (historical column name; see SessionStore.claim). */
     time_suspended: integer(),
     resume_attempts: integer().notNull().default(0),
+    /** The claim generation whose "Continuing after restart" notice was already admitted. */
+    resume_notice: integer(),
   },
   (table) => [
     index("session_v2_project_time_id_idx").on(table.project_id, table.time_updated, table.id),
