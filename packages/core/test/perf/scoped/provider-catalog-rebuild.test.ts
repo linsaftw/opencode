@@ -12,6 +12,7 @@ import { AbsolutePath } from "@opencode/core/schema"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Model } from "@opencode/schema/model"
 import { testEffect } from "../../lib/effect"
+import { budget } from "./benchmark"
 
 // Self-contained probe for the two hot paths of a Location start and its first prompt:
 // a batch of provider/model catalog registrations, and the reads/settings a model resolution makes.
@@ -122,6 +123,8 @@ it.live(
           }).pipe(Effect.scoped),
         verify: (snapshot) => expect(snapshot.records.size).toBe(providerCount),
       })
+      // Measured 2026-12-02: median 8.342 ms (p95 13.09). Budget ~3x median.
+      budget(rebuild, { medianWallMs: 25, p95WallMs: 40 })
 
       // Keep these registrations alive for the read scenarios; the test body owns their scope.
       const seeded = definitions(0)
@@ -146,6 +149,8 @@ it.live(
           expect(all.length).toBe(providerCount)
         },
       })
+      // Measured 2026-12-02: median 0.132 ms (p95 0.215). Budget ~3x median.
+      budget(reads, { medianWallMs: 0.4, p95WallMs: 0.7 })
 
       const settingsResult = yield* measure("model-resolution-settings", {
         iterations: 25,
@@ -179,6 +184,8 @@ it.live(
           expect(result.tls).toEqual({ cert: "certificate", key: "key" })
         },
       })
+      // Measured 2026-12-02: median 0.179 ms (p95 0.314), 50x amplified helper loop. Budget ~3x median.
+      budget(settingsResult, { medianWallMs: 0.6, p95WallMs: 1.1 })
 
       expect(rebuild.count).toBe(7)
       expect(reads.count).toBe(25)

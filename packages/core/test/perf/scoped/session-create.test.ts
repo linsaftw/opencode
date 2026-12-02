@@ -23,7 +23,8 @@ import { testEffect } from "../../lib/effect"
 import { initGit } from "../../fixture/git"
 import { offlineModels } from "../../fixture/models"
 import { tmpdirScoped } from "../../fixture/tmpdir"
-import { benchmark } from "./benchmark"
+import { benchmark, budget } from "./benchmark"
+import { seedSessionList } from "./fixture"
 const layer = AppNodeBuilder.build(
   LayerNode.group([
     Database.node,
@@ -60,7 +61,7 @@ it.live(
       const warm = yield* sessions.create({ location, title: "warmup" })
       expect(warm.location.directory).toBe(subdirectory)
       expect(warm.subpath).toBe(RelativePath.make("packages/app"))
-      yield* benchmark("session-create-in-subdirectory", {
+      const created = yield* benchmark("session-create-in-subdirectory", {
         iterations: 25,
         warmup: 5,
         run: () => sessions.create({ location, title: "benchmark create" }),
@@ -70,8 +71,29 @@ it.live(
           expect(created.projectID).toBe(warm.projectID)
         },
       })
+      // Measured 2026-12-02: median 3.345 ms (p95 5.701). Budget ~3x median.
+      budget(created, { medianWallMs: 10, p95WallMs: 15 })
       const known = yield* projects.list()
       expect(known.some((project) => project.id === warm.projectID)).toBe(true)
+    }),
+  60_000,
+)
+
+it.live(
+  "session-list-100-sessions",
+  () =>
+    Effect.gen(function* () {
+      const db = (yield* Database.Service).db
+      yield* seedSessionList(db, { sessions: 100, messagesPerSession: 50 })
+      const store = yield* SessionStore.Service
+      const listed = yield* benchmark("session-list-100-sessions", {
+        iterations: 25,
+        warmup: 5,
+        run: () => store.list({ project: Project.ID.global, limit: 100 }),
+        verify: (sessionList) => expect(sessionList).toHaveLength(100),
+      })
+      // Measured 2026-12-02: median 2.251 ms (p95 3.533) for 100 sessions x 50 messages. Budget ~3x median.
+      budget(listed, { medianWallMs: 7, p95WallMs: 11 })
     }),
   60_000,
 )

@@ -212,8 +212,12 @@ const benchmark = <A, E, R>(options: BenchmarkOptions<A, E, R>) =>
       p95CpuMs: percentile(cpu, 0.95),
     }
     console.log(JSON.stringify(result))
-    // Probe, not a speed gate: only guard the per-scenario budget from the brief.
-    expect(result.p95WallMs).toBeLessThan(1000)
+    // The structural gate: a lost read connection, a blocking writer or a coalesced queue shows up
+    // as SQLITE_BUSY rather than as a stable number of milliseconds, so this is the assertion that
+    // must never soften. Wall-clock limits below are set against the loaded figure and only catch an
+    // order-of-magnitude regression such as a reintroduced full scan.
+    expect(result.busyOrLocked).toBe(0)
+    expect(result.p95WallMs).toBeLessThan(250)
     if (options.limits) budget(result, options.limits)
     return result
   })
@@ -278,8 +282,10 @@ it.live(
           expect(value).toBeDefined()
           expect(value?.message?.type).toBe("user")
         },
-        // Measured 2026-12-02: median 4.745 ms, p95 5.421 ms (file-backed WAL). Budget ~3x median.
-        limits: { medianWallMs: 14.2, p95WallMs: 17 },
+        // Measured 2026-12-02 idle: median 4.745 ms, p95 5.421 ms (file-backed WAL). Under parallel
+        // machine load the p95 reached 25.4 ms, so the p95 gate sits well above the loaded figure: it
+        // catches an order-of-magnitude regression, not scheduling jitter.
+        limits: { medianWallMs: 45, p95WallMs: 120 },
       })
     }),
   120_000,
@@ -309,8 +315,9 @@ it.live(
           const value = session as { title?: string } | undefined
           expect(value?.title).toBe(`Contended title ${suffix(index)}`)
         },
-        // Measured 2026-12-02: median 3.063 ms, p95 4.019 ms (file-backed WAL). Budget ~3x median.
-        limits: { medianWallMs: 9.2, p95WallMs: 12 },
+        // Measured 2026-12-02 idle: median 3.063 ms, p95 4.019 ms (file-backed WAL). p95 gate keeps
+        // order-of-magnitude headroom above the loaded figure.
+        limits: { medianWallMs: 40, p95WallMs: 110 },
       })
     }),
   120_000,
@@ -340,9 +347,10 @@ it.live(
           expect(typed.recent).toHaveLength(50)
           expect(typed.byID).toBeDefined()
         },
-        // Measured 2026-12-02: median 2.313 ms, p95 2.343 ms (file-backed WAL; reads use the
-        // dedicated connection so they do not queue). Budget ~3x median.
-        limits: { medianWallMs: 7, p95WallMs: 10 },
+        // Measured 2026-12-02 idle: median 2.313 ms, p95 2.343 ms (file-backed WAL; reads use the
+        // dedicated connection so they do not queue). The real assertion here is that reads keep
+        // serving beside a held writer at all; the p95 gate only catches a lost read connection.
+        limits: { medianWallMs: 30, p95WallMs: 90 },
       })
     }),
   120_000,
@@ -588,8 +596,9 @@ it.live(
           expect(typed.sessions.some((session) => session.title === typed.title)).toBe(true)
           expect(typed.listed.sessions?.some((session) => session.title === typed.title)).toBe(true)
         },
-        // Measured 2026-12-02: median 8.212 ms, p95 9.611 ms (file-backed WAL). Budget ~3x median.
-        limits: { medianWallMs: 24.6, p95WallMs: 30 },
+        // Measured 2026-12-02 idle: median 8.212 ms, p95 9.611 ms (file-backed WAL). p95 gate keeps
+        // order-of-magnitude headroom above the loaded figure.
+        limits: { medianWallMs: 75, p95WallMs: 180 },
       })
     }),
   120_000,

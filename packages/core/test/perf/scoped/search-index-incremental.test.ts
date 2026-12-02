@@ -9,7 +9,7 @@ import { Effect } from "effect"
 import { SQLiteDialect } from "drizzle-orm/sqlite-core/dialect"
 import type { SQL } from "drizzle-orm"
 import { SessionSearchIndex } from "@opencode/core/session/search-index"
-import { benchmark } from "./benchmark"
+import { benchmark, budget } from "./benchmark"
 
 const Messages = 10_000
 const Sessions = 100
@@ -115,6 +115,7 @@ test(
     )
 
     await Effect.runPromise(
+      // Measured 2026-12-02: median 0.072 ms (p95 0.135). Budget ~3x median.
       benchmark("session-search-index-incremental-append-10k", {
         iterations: 15,
         warmup: 3,
@@ -129,7 +130,7 @@ test(
           expect(rows).toHaveLength(1)
           expect(rows[0]?.id).toBe(id)
         },
-      }),
+      }).pipe(Effect.tap((result) => Effect.sync(() => budget(result, { medianWallMs: 0.2, p95WallMs: 0.6 })))),
     )
     raw.close()
   },
