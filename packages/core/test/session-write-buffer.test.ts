@@ -235,6 +235,97 @@ describe("session write buffer", () => {
       expect(batches).toEqual([2])
     }),
   )
+
+  it.effect("measures each appended event once, not again when it is removed", () =>
+    Effect.gen(function* () {
+      const { buffer, gate } = yield* blockedBuffer()
+      let serialized = 0
+      const data = {
+        sessionID,
+        assistantMessageID: messageID,
+        ordinal: 0,
+        delta: "x",
+        toJSON: () => {
+          serialized++
+          return { sessionID, assistantMessageID: messageID, ordinal: 0, delta: "x" }
+        },
+      }
+      yield* buffer.append(sessionID, SessionEvent.Text.Delta, data as never)
+      expect(serialized).toBe(1)
+      yield* Deferred.succeed(gate, undefined)
+      yield* buffer.barrier(sessionID)
+      expect(serialized).toBe(1)
+    }),
+  )
+
+  it.effect("coalesces a burst of appends into a bounded number of flushes and commits each event once", () =>
+    Effect.gen(function* () {
+      const gate = yield* Deferred.make<void>()
+      const batches: string[][] = []
+      const buffer = yield* SessionWriteBuffer.make({
+        commit: (items) =>
+          Deferred.await(gate).pipe(
+            Effect.tap(() => Effect.sync(() => batches.push(items.map((item) => item.id)))),
+            Effect.as([] as Event.Payload[]),
+          ),
+      })
+      const sessions = ["ses_burst_1", "ses_burst_2", "ses_burst_3", "ses_burst_4", "ses_burst_5"]
+      const ids: string[] = []
+      yield* Effect.forEach(
+        Array.from({ length: 20 }, (_, index) => index),
+        (index) =>
+          Effect.forEach(
+            sessions,
+            (session) =>
+              Effect.gen(function* () {
+                const event = yield* buffer.append(Session.ID.make(session), SessionEvent.Text.Delta, {
+                  ...delta(`${session}-${index}`, index),
+                  sessionID: Session.ID.make(session),
+                })
+                ids.push(event.id)
+              }),
+            { discard: true },
+          ),
+        { discard: true },
+      )
+      yield* Deferred.succeed(gate, undefined)
+      yield* buffer.flush
+      const committed = batches.flat()
+      expect(committed.length).toBe(ids.length)
+      expect(new Set(committed).size).toBe(ids.length)
+      expect(batches.length).toBeLessThanOrEqual(4)
+      expect(buffer.pending().count).toBe(0)
+    }),
+  )
+
+  it.effect("keeps a recreated session entry when the old one is discarded during a commit", () =>
+    Effect.gen(function* () {
+      const batches: string[][] = []
+      let buffer: SessionWriteBuffer.Interface
+      let afterID: string | undefined
+      let reseeded = false
+      buffer = yield* SessionWriteBuffer.make({
+        commit: (items) =>
+          Effect.sync(() => batches.push(items.map((item) => item.id))).pipe(
+            Effect.tap(() =>
+              reseeded
+                ? Effect.void
+                : Effect.gen(function* () {
+                    reseeded = true
+                    yield* buffer.discard(sessionID)
+                    afterID = (yield* buffer.append(sessionID, SessionEvent.Text.Delta, delta("after"))).id
+                  }),
+            ),
+            Effect.as([] as Event.Payload[]),
+          ),
+      })
+      yield* buffer.append(sessionID, SessionEvent.Text.Delta, delta("before"))
+      yield* buffer.flush
+      expect(afterID).toBeDefined()
+      expect(batches.flat()).toContain(afterID!)
+      expect(buffer.pending(sessionID).count).toBe(0)
+    }),
+  )
 })
 
 describe("bus batched commit", () => {

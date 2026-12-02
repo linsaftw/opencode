@@ -93,8 +93,11 @@ export interface Interface {
   readonly flush: Effect.Effect<void>
 }
 
+/** A buffered event with the size measured once at append time. */
+type BufferedItem = { readonly item: BatchItem; readonly size: number }
+
 type SessionState = {
-  items: BatchItem[]
+  items: BufferedItem[]
   bytes: number
   appended: number
   flushed: number
@@ -104,7 +107,7 @@ type SessionState = {
   forceSync: boolean
 }
 
-type FlushSlot = { readonly state: SessionState; readonly take: number }
+type FlushSlot = { readonly id: string; readonly state: SessionState; readonly take: number }
 
 const measure = (item: BatchItem) =>
   (JSON.stringify(item.data)?.length ?? 0) + item.definition.type.length + 64
@@ -140,6 +143,8 @@ export const make = (options: {
     let forced = 0
     let fallbacked = 0
     let nextID = 0
+    // A single pending wake token coalesces every append since the last flush.
+    let wakePending = false
 
     const state = (sessionID: string) => {
       const existing = sessions.get(sessionID)
@@ -152,25 +157,23 @@ export const make = (options: {
     const flushOnce = Effect.gen(function* () {
       const slots: FlushSlot[] = []
       const batch: BatchItem[] = []
-      for (const session of sessions.values()) {
+      for (const [id, session] of sessions) {
         if (session.items.length === 0) continue
         const take = session.items.length
-        slots.push({ state: session, take })
-        batch.push(...session.items)
+        slots.push({ id, state: session, take })
+        batch.push(...session.items.map((entry) => entry.item))
       }
       if (batch.length === 0) return
       yield* options.commit(batch)
       for (const slot of slots) {
         const removed = slot.state.items.splice(0, slot.take)
-        const freed = removed.reduce((total, item) => total + measure(item), 0)
+        const freed = removed.reduce((total, entry) => total + entry.size, 0)
         slot.state.bytes -= freed
         slot.state.flushed += removed.length
-        slot.state.durable -= removed.filter((item) => item.definition.durable !== undefined).length
+        slot.state.durable -= removed.filter((entry) => entry.item.definition.durable !== undefined).length
         globalCount -= removed.length
         globalBytes -= freed
-        if (slot.state.items.length === 0) {
-          for (const [id, current] of sessions) if (current === slot.state) sessions.delete(id)
-        }
+        if (slot.state.items.length === 0 && sessions.get(slot.id) === slot.state) sessions.delete(slot.id)
       }
     })
 
@@ -179,12 +182,14 @@ export const make = (options: {
     const writer = Effect.gen(function* () {
       while (true) {
         yield* Queue.take(queue)
+        wakePending = false
         yield* flushExclusive.pipe(
           Effect.catchCause((cause) =>
             Effect.gen(function* () {
               yield* Effect.logError("Session write buffer flush failed", cause)
               // Retry shortly rather than dropping buffered events.
               yield* Effect.sleep("25 millis")
+              wakePending = true
               Queue.offerUnsafe(queue, undefined)
             }),
           ),
@@ -242,13 +247,13 @@ export const make = (options: {
             Effect.map((published) => published as Event.Payload<typeof definition>),
           )
         }
-        const bytes = measure(item)
-        session.items.push(item)
-        session.bytes += bytes
+        const measured = measure(item)
+        session.items.push({ item, size: measured })
+        session.bytes += measured
         session.appended++
         if (definition.durable) session.durable++
         globalCount++
-        globalBytes += bytes
+        globalBytes += measured
         if (
           session.items.length >= SESSION_EVENTS ||
           session.bytes >= SESSION_BYTES ||
@@ -256,7 +261,10 @@ export const make = (options: {
           globalBytes >= GLOBAL_BYTES
         )
           forced++
-        yield* Queue.offer(queue, undefined)
+        if (!wakePending) {
+          wakePending = true
+          yield* Queue.offer(queue, undefined)
+        }
         return payload
       })
 
@@ -282,10 +290,10 @@ export const make = (options: {
       // fold the same fragment twice before the batch that dedupes it reaches the bus.
       const seen = new Set<Event.ID>()
       const unique: BatchItem[] = []
-      for (const item of items) {
-        if (seen.has(item.id)) continue
-        seen.add(item.id)
-        unique.push(item)
+      for (const entry of items) {
+        if (seen.has(entry.item.id)) continue
+        seen.add(entry.item.id)
+        unique.push(entry.item)
       }
       return unique.map(toPayload)
     }
@@ -302,7 +310,7 @@ export const make = (options: {
       Effect.sync(() => {
         const session = sessions.get(sessionID)
         if (!session) return
-        const freed = session.items.reduce((total, item) => total + measure(item), 0)
+        const freed = session.items.reduce((total, entry) => total + entry.size, 0)
         globalCount -= session.items.length
         globalBytes -= freed
         session.items = []
