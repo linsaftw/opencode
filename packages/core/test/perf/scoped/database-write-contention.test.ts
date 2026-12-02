@@ -1,21 +1,26 @@
-// Scoped probe for database write contention on a real in-memory SQLite database.
+// Scoped probe for database write contention on a real file-backed WAL SQLite database.
 //
 // Each scenario runs the normal workflow (append, durable event + fold, read, list
-// rebuild) while a competing fiber holds `BEGIN IMMEDIATE` for 2ms. The in-memory
-// client serializes all work through one connection, so the held write transaction
-// blocks the measured workflow until it commits: that queueing is the contention
-// this probe reports as wall time. A `busyOrLocked` count records whether SQLite
-// itself surfaced a lock error instead of the client queueing.
+// rebuild) while a competing fiber holds `BEGIN IMMEDIATE` for 2ms. Writes go through
+// the primary `db` connection, so the held write transaction serializes them until it
+// commits: that queueing is the contention this probe reports as wall time. `SessionStore`
+// reads use the dedicated `read` connection, which WAL lets proceed beside the writer, so
+// the read portion of a mixed workflow does not queue; `database-read-concurrency.test.ts`
+// measures that separation directly. A `busyOrLocked` count records whether SQLite itself
+// surfaced a lock error instead of the client queueing.
 //
-// Self-contained on purpose: it does not import benchmark.ts or fixture.ts, so the
-// scoped suite can change those without breaking this probe. Deterministic seed,
-// warmup + measured iterations, one JSON line per scenario, scoped teardown.
+// Self-contained on purpose: it does not import fixture.ts, so the scoped suite can
+// change it without breaking this probe. Deterministic seed, warmup + measured
+// iterations, one JSON line per scenario, scoped teardown. The database file lives in
+// a temp directory acquired by the layer and removed when the test scope closes.
 import { expect } from "bun:test"
+import path from "path"
 import { eq, sql } from "drizzle-orm"
-import { Cause, Deferred, Effect, Fiber, Exit, type Scope } from "effect"
+import { Cause, Deferred, Effect, Fiber, Exit, Layer, type Scope } from "effect"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
+import { Global } from "@opencode/util/global"
 import { Project } from "@opencode/core/project"
 import { ProjectTable } from "@opencode/core/project/sql"
 import { AbsolutePath } from "@opencode/core/schema"
@@ -33,17 +38,31 @@ import { Model } from "@opencode/schema/model"
 import { Provider } from "@opencode/schema/provider"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { testEffect } from "../../lib/effect"
+import { tmpdirScoped } from "../../fixture/tmpdir"
+import { budget } from "./benchmark"
 
-const layer = AppNodeBuilder.build(
-  LayerNode.group([
-    Database.node,
-    Bus.node,
-    SessionProjector.node,
-    SessionInbox.node,
-    SessionStore.node,
-    SessionSearch.node,
-  ]),
-  [Bus.node.replace(Bus.configured({ persist: true }))],
+// One file-backed WAL database per test scope; the temp directory is released (and
+// the file, -wal and -shm removed) when the test's scope closes.
+const layer = Layer.unwrap(
+  Effect.map(tmpdirScoped(), (tmp) =>
+    AppNodeBuilder.build(
+      LayerNode.group([
+        Database.node,
+        Bus.node,
+        SessionProjector.node,
+        SessionInbox.node,
+        SessionStore.node,
+        SessionSearch.node,
+      ]),
+      [
+        Bus.node.replace(Bus.configured({ persist: true })),
+        Database.node.replace(Database.configured({ path: path.join(tmp.path, "write-contention.db") })),
+        Global.node.replace(
+          Global.layerWith({ data: tmp.path, cache: tmp.path, config: tmp.path, state: tmp.path, tmp: tmp.path }),
+        ),
+      ],
+    ),
+  ),
 )
 const it = testEffect(layer)
 
@@ -147,6 +166,8 @@ interface BenchmarkOptions<A, E, R> {
   readonly scenario: string
   readonly run: (index: number) => Effect.Effect<A, E, R>
   readonly verify?: (value: A, index: number) => void
+  /** Regression gate from `budget()`; see the measured baseline comment at each call site. */
+  readonly limits?: { readonly medianWallMs?: number; readonly p95WallMs?: number; readonly medianCpuMs?: number }
 }
 
 /**
@@ -193,6 +214,7 @@ const benchmark = <A, E, R>(options: BenchmarkOptions<A, E, R>) =>
     console.log(JSON.stringify(result))
     // Probe, not a speed gate: only guard the per-scenario budget from the brief.
     expect(result.p95WallMs).toBeLessThan(1000)
+    if (options.limits) budget(result, options.limits)
     return result
   })
 
@@ -256,6 +278,8 @@ it.live(
           expect(value).toBeDefined()
           expect(value?.message?.type).toBe("user")
         },
+        // Measured 2026-12-02: median 4.745 ms, p95 5.421 ms (file-backed WAL). Budget ~3x median.
+        limits: { medianWallMs: 14.2, p95WallMs: 17 },
       })
     }),
   120_000,
@@ -285,6 +309,8 @@ it.live(
           const value = session as { title?: string } | undefined
           expect(value?.title).toBe(`Contended title ${suffix(index)}`)
         },
+        // Measured 2026-12-02: median 3.063 ms, p95 4.019 ms (file-backed WAL). Budget ~3x median.
+        limits: { medianWallMs: 9.2, p95WallMs: 12 },
       })
     }),
   120_000,
@@ -314,6 +340,9 @@ it.live(
           expect(typed.recent).toHaveLength(50)
           expect(typed.byID).toBeDefined()
         },
+        // Measured 2026-12-02: median 2.313 ms, p95 2.343 ms (file-backed WAL; reads use the
+        // dedicated connection so they do not queue). Budget ~3x median.
+        limits: { medianWallMs: 7, p95WallMs: 10 },
       })
     }),
   120_000,
@@ -559,6 +588,8 @@ it.live(
           expect(typed.sessions.some((session) => session.title === typed.title)).toBe(true)
           expect(typed.listed.sessions?.some((session) => session.title === typed.title)).toBe(true)
         },
+        // Measured 2026-12-02: median 8.212 ms, p95 9.611 ms (file-backed WAL). Budget ~3x median.
+        limits: { medianWallMs: 24.6, p95WallMs: 30 },
       })
     }),
   120_000,

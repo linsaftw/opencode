@@ -29,9 +29,37 @@ const percentile = (samples: readonly number[], fraction: number) => {
 }
 
 /**
+ * Fails the test when a probe exceeds its budget.
+ *
+ * Absolute wall-clock limits are machine dependent, so a caller sets each limit well above the
+ * median it measured on an idle machine (typically 3x) and states that measurement in a comment.
+ * The gate exists to catch order-of-magnitude regressions such as a lost index, a reintroduced
+ * full scan or a synchronous write on the hot path, not to police a few milliseconds of drift
+ * (see .opencode/skills/unit-tests/SKILL.md).
+ */
+export const budget = (
+  result: BenchmarkResult,
+  limits: { readonly medianWallMs?: number; readonly p95WallMs?: number; readonly medianCpuMs?: number },
+) => {
+  const exceeded = [
+    limits.medianWallMs !== undefined && result.medianWallMs > limits.medianWallMs
+      ? `medianWallMs ${result.medianWallMs} > ${limits.medianWallMs}`
+      : undefined,
+    limits.p95WallMs !== undefined && result.p95WallMs > limits.p95WallMs
+      ? `p95WallMs ${result.p95WallMs} > ${limits.p95WallMs}`
+      : undefined,
+    limits.medianCpuMs !== undefined && result.medianCpuMs > limits.medianCpuMs
+      ? `medianCpuMs ${result.medianCpuMs} > ${limits.medianCpuMs}`
+      : undefined,
+  ].filter((entry) => entry !== undefined)
+  if (exceeded.length === 0) return
+  throw new Error(`${result.scenario} exceeded budget: ${exceeded.join(", ")}`)
+}
+
+/**
  * Runs one effect repeatedly and prints a single JSON line with count, median/p95 wall ms and CPU ms.
- * Setup belongs outside the loop; only `run` and `verify` are timed. No wall-clock assertion is made:
- * this is a probe, not a speed gate (see .opencode/skills/unit-tests/SKILL.md).
+ * Setup belongs outside the loop; only `run` and `verify` are timed. Timings alone are a probe;
+ * call `budget` when a scenario needs a regression gate.
  */
 export const benchmark = <A, E, R>(scenario: string, options: BenchmarkOptions<A, E, R>) =>
   Effect.gen(function* () {
