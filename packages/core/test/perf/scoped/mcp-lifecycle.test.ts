@@ -17,13 +17,16 @@ const commandName = (command: ChildProcess.Command): string =>
 /** Times one readiness read; a 1s bound fails the probe if a read starts waiting on a server. */
 const measure = <A, E>(effect: Effect.Effect<A, E>) =>
   Effect.gen(function* () {
+    const before = process.cpuUsage()
     const started = performance.now()
     const exit = yield* effect.pipe(Effect.timeout("1 second"), Effect.exit)
+    const used = process.cpuUsage(before)
     return {
       ok: Exit.isSuccess(exit),
       value: Exit.isSuccess(exit) ? exit.value : undefined,
       cause: Exit.isFailure(exit) ? Cause.pretty(exit.cause) : undefined,
       ms: performance.now() - started,
+      cpuMs: (used.user + used.system) / 1000,
     }
   })
 
@@ -104,6 +107,91 @@ describe("MCP lifecycle readiness", () => {
       )
       expect(yield* place.mcp.tools().pipe(Effect.map((tools) => tools.some((tool) => tool.server === "broken")))).toBe(
         false,
+      )
+    }),
+  )
+
+  it.live("cold open and readiness with many local servers", () =>
+    Effect.gen(function* () {
+      const serverCount = 8
+      const toolsPerServer = 40
+      const servers = Object.fromEntries(
+        Array.from({ length: serverCount }, (_, index) => [`srv${index}`, local(`srv${index}`)]),
+      )
+      const w = yield* world
+      const sample = Effect.fnUntraced(function* (withCpu: boolean) {
+        const fake = fakeStdio({ tools: toolsPerServer })
+        const before = withCpu ? process.cpuUsage() : undefined
+        const started = performance.now()
+        const place = yield* w.open({ servers, environment: fake.environment })
+        const openMs = performance.now() - started
+        const connected = yield* until(
+          "all servers to connect",
+          place.mcp.servers().pipe(Effect.map((items) => items.filter((item) => item.status.status === "connected"))),
+          (items) => items.length === serverCount,
+        )
+        expect(connected).toHaveLength(serverCount)
+        // First flush after connect pays the cold registration of every discovered tool.
+        const coldFlush = yield* measure(place.mcpTool.flush)
+        // Once the registry is current, each model step's flush only checks the listing.
+        const flush = yield* measure(
+          Effect.forEach(Array.from({ length: 5 }, () => place.mcpTool.flush), (effect) => effect, {
+            concurrency: 1,
+            discard: true,
+          }),
+        )
+        const mcpTools = yield* measure(place.mcp.tools())
+        const registry = yield* measure(place.tools.list())
+        const instructions = yield* measure(place.mcp.instructions())
+        const used = before ? process.cpuUsage(before) : undefined
+        yield* place.close
+        return {
+          openMs,
+          cpuMs: used ? (used.user + used.system) / 1000 : 0,
+          coldFlushMs: coldFlush.ms,
+          coldFlushCpuMs: coldFlush.cpuMs,
+          flushMs: flush.ms / 5,
+          mcpToolsMs: mcpTools.ms,
+          registryMs: registry.ms,
+          instructionsMs: instructions.ms,
+          flushCpuMs: flush.cpuMs / 5,
+          flushOk: coldFlush.ok && flush.ok,
+          toolCount: mcpTools.value?.length ?? 0,
+          registryCount: registry.value?.length ?? 0,
+          instructionCount: instructions.value?.length ?? 0,
+        }
+      })
+      const values: Array<Effect.Success<ReturnType<typeof sample>>> = []
+      for (let index = -1; index < 7; index++) {
+        const value = yield* sample(index >= 0)
+        if (index < 0) continue
+        expect(value.flushOk).toBe(true)
+        expect(value.toolCount).toBe(serverCount * toolsPerServer)
+        expect(value.registryCount).toBe(serverCount * toolsPerServer)
+        expect(value.openMs).toBeLessThan(1_000)
+        values.push(value)
+      }
+      const stat = (pick: (value: (typeof values)[number]) => number) => {
+        const sorted = values.map(pick).sort((a, b) => a - b)
+        const at = (fraction: number) => Number(sorted[Math.min(sorted.length - 1, Math.ceil(sorted.length * fraction) - 1)].toFixed(3))
+        return { median: at(0.5), p95: at(0.95) }
+      }
+      console.log(
+        JSON.stringify({
+          scenario: "mcp-many-servers",
+          servers: serverCount,
+          toolsPerServer,
+          count: values.length,
+          open: stat((value) => value.openMs),
+          openCpu: stat((value) => value.cpuMs),
+          coldFlush: stat((value) => value.coldFlushMs),
+          coldFlushCpu: stat((value) => value.coldFlushCpuMs),
+          flush: stat((value) => value.flushMs),
+          flushCpu: stat((value) => value.flushCpuMs),
+          mcpTools: stat((value) => value.mcpToolsMs),
+          registry: stat((value) => value.registryMs),
+          instructions: stat((value) => value.instructionsMs),
+        }),
       )
     }),
   )

@@ -802,6 +802,7 @@ export const layer = (options?: Options) =>
       const dropRetained = Effect.fnUntraced(function* (name: ServerName, entry: ServerEntry) {
         entry.retry = undefined
         entry.tagged = undefined
+        invalidateToolList()
         if (!entry.retained) return
         entry.retained = undefined
         yield* bus.publish(McpEvent.ToolsChanged, { server: name })
@@ -1054,8 +1055,14 @@ export const layer = (options?: Options) =>
       // connection's list once per listing instead of on every read.
       const serverTools = (name: ServerName, entry: ServerEntry) => {
         const source = entry.connection.tools ?? entry.retained?.tools
-        if (!source) return []
-        if (entry.tagged?.source !== source)
+        if (!source) {
+          if (entry.tagged) {
+            entry.tagged = undefined
+            toolList = undefined
+          }
+          return []
+        }
+        if (entry.tagged?.source !== source) {
           entry.tagged = {
             source,
             tools: source.map(
@@ -1066,7 +1073,17 @@ export const layer = (options?: Options) =>
               }),
             ),
           }
+          // The listing changed, so the next read rebuilds the sorted snapshot.
+          toolList = undefined
+        }
         return entry.tagged.tools
+      }
+
+      // Cached so per-step reads return the same array: the tool registry sees an unchanged listing by
+      // reference and skips its reconciliation instead of scanning every tool again.
+      let toolList: Tool[] | undefined
+      const invalidateToolList = () => {
+        toolList = undefined
       }
 
       const toCatalog = (name: ServerName, catalog: McpConnection.Catalog) =>
@@ -1103,6 +1120,7 @@ export const layer = (options?: Options) =>
         if (previous) yield* disposeServer(name, previous)
         const entry = makeEntry(name, serverConfig, yield* Clock.currentTimeMillis)
         entries.set(name, entry)
+        invalidateToolList()
         yield* Effect.gen(function* () {
           yield* register(name, entry)
           yield* load(name, entry)
@@ -1127,6 +1145,7 @@ export const layer = (options?: Options) =>
         yield* disposeServer(name, entry)
         // Credentials are keyed by name + URL and intentionally survive removal for a later re-add.
         entries.delete(name)
+        invalidateToolList()
         yield* bus.publish(McpEvent.StatusChanged, { server: name })
       })
 
@@ -1140,11 +1159,13 @@ export const layer = (options?: Options) =>
         const next = remaining.at(-1)
         if (!next) {
           attached.delete(name)
+          invalidateToolList()
           yield* Scope.close(entry.scope, Exit.void)
           return yield* bus.publish(McpEvent.ToolsChanged, { server: name })
         }
         // Unlocked reads must never pick a closing connection, so update the stack before closing it.
         attached.set(name, remaining)
+        invalidateToolList()
         yield* Scope.close(entry.scope, Exit.void)
         // Closing an idle connection changes nothing visible.
         if (stack.at(-1) !== entry) return
@@ -1155,6 +1176,7 @@ export const layer = (options?: Options) =>
           Effect.timeout(FALLBACK_LIST_TIMEOUT),
           Effect.map((tools) => {
             next.tools = toAttachedTools(name, tools)
+            invalidateToolList()
           }),
           Effect.ignore,
         )
@@ -1203,6 +1225,7 @@ export const layer = (options?: Options) =>
           }
           const entry: AttachedEntry = { scope, client: result.connection, tools: toAttachedTools(name, result.tools) }
           attached.set(name, [...(attached.get(name) ?? []), entry])
+          invalidateToolList()
           const locked = <E>(effect: Effect.Effect<void, E>) =>
             fork(effect.pipe(attachedLocks.withLock(name), Effect.ignore))
           result.connection.onClose(() => locked(detach(name, entry)))
@@ -1211,6 +1234,7 @@ export const layer = (options?: Options) =>
             Effect.timeout(FALLBACK_LIST_TIMEOUT),
             Effect.map((tools) => {
               entry.tools = toAttachedTools(name, tools)
+              invalidateToolList()
             }),
             Effect.andThen(bus.publish(McpEvent.ToolsChanged, { server: name })),
           )
@@ -1237,6 +1261,7 @@ export const layer = (options?: Options) =>
           for (const [name, server] of servers) {
             entries.set(name, makeEntry(name, server, started))
           }
+          invalidateToolList()
           yield* Effect.forEach(entries, ([name, entry]) => register(name, entry), {
             concurrency: "unbounded",
             discard: true,
@@ -1380,15 +1405,25 @@ export const layer = (options?: Options) =>
         }),
         // Reads report what is connected now; servers still starting contribute once they publish a change.
         tools: Effect.fn("MCP.tools")(function* () {
+          if (toolList) {
+            let stale = false
+            for (const entry of entries.values()) {
+              if ((entry.connection.tools ?? entry.retained?.tools) !== entry.tagged?.source) {
+                stale = true
+                break
+              }
+            }
+            if (!stale) return toolList
+          }
           const clients = Array.from(attached.values()).flatMap((stack) => stack.at(-1)?.tools ?? [])
           // Match callTool: an attached client's tool shadows a configured server's tool of the same name.
           const shadowed = new Set(clients.map((tool) => `${tool.server}\0${tool.name}`))
-          return [
+          return (toolList = [
             ...Array.from(entries)
               .flatMap(([name, entry]) => serverTools(name, entry))
               .filter((tool) => !shadowed.has(`${tool.server}\0${tool.name}`)),
             ...clients,
-          ].toSorted((a, b) => a.server.localeCompare(b.server) || a.name.localeCompare(b.name))
+          ].toSorted((a, b) => a.server.localeCompare(b.server) || a.name.localeCompare(b.name)))
         }),
         awaitStartup: Effect.fn("MCP.awaitStartup")(function* () {
           const now = yield* Clock.currentTimeMillis

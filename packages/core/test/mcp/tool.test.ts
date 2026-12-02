@@ -1,4 +1,5 @@
 import { describe, expect } from "bun:test"
+import { ConfigMCP } from "@opencode/schema/config/mcp"
 import fs from "node:fs/promises"
 import { Mcp } from "@opencode/core/mcp/index"
 import { Permission } from "@opencode/core/permission"
@@ -7,6 +8,7 @@ import { Tool } from "@opencode/core/tool"
 import { McpTool } from "@opencode/core/tool/mcp"
 import { McpEventTools } from "@opencode/core/tool/plugin/mcp-events"
 import { McpResourceTools } from "@opencode/core/tool/plugin/mcp-resource"
+import { fakeStdio } from "./fixture/fake-stdio"
 import { Deferred, Effect, Fiber, Layer, Schema } from "effect"
 import { testEffect } from "../lib/effect"
 import { permissionLayer } from "../lib/permission"
@@ -184,6 +186,74 @@ describe("MCP tools", () => {
       yield* place.mcpTool.flush
       expect((yield* call("direct_echo")).output).toBe("override")
       expect((yield* call("direct_added_1")).output).toBe("added_1")
+    }),
+  )
+
+  it.live("return the same tool list until a server changes its catalog", () =>
+    Effect.gen(function* () {
+      const { call, place } = yield* setup
+      const initial = yield* place.mcp.tools()
+      expect(yield* place.mcp.tools()).toBe(initial)
+
+      yield* call("direct_change")
+      const changed = yield* until(
+        "the changed tool list",
+        place.mcp.tools(),
+        (tools) => tools.some((tool) => tool.name === "added_1"),
+      )
+      expect(changed).not.toBe(initial)
+      expect(changed.map((tool) => tool.name)).toContain("added_1")
+
+      // The registry recompiles from the new catalog instead of keeping its previous listing.
+      yield* place.mcpTool.flush
+      expect((yield* place.tools.list()).map((tool) => tool.id)).toContain("direct_added_1")
+    }),
+  )
+
+  it.live("refreshes the tool registry on catalog changes, disconnect, and reconnect", () =>
+    Effect.gen(function* () {
+      const fake = fakeStdio({ tools: 2 })
+      const place = yield* (yield* world).open({
+        servers: { direct: new ConfigMCP.Local({ type: "local", command: ["fake"], protocol: "legacy" }) },
+        environment: fake.environment,
+      })
+      yield* place.settled("direct")
+      yield* place.mcpTool.flush
+      const initial = yield* place.tools.list()
+      expect(initial.map((tool) => tool.id)).toContain("direct_echo_0")
+      expect(initial.map((tool) => tool.id)).toContain("direct_echo_1")
+
+      yield* place.mcp.disconnect("direct")
+      yield* until("the disconnected tool list", place.mcp.tools(), (tools) => tools.length === 0)
+      yield* place.mcpTool.flush
+      const disconnected = yield* until(
+        "the registry to drop disconnected tools",
+        place.tools.list(),
+        (tools) => !tools.some((tool) => tool.id === "direct_echo_0"),
+      )
+      expect(disconnected.map((tool) => tool.id)).not.toContain("direct_echo_0")
+      expect(disconnected.map((tool) => tool.id)).not.toContain("direct_echo_1")
+
+      yield* place.mcp.connect("direct")
+      yield* until("reconnected tools", place.mcp.tools(), (tools) => tools.length === 2)
+      yield* place.mcpTool.flush
+      const reconnected = yield* until(
+        "the registry to expose reconnected tools",
+        place.tools.list(),
+        (tools) => tools.some((tool) => tool.id === "direct_echo_0"),
+      )
+      expect(reconnected.map((tool) => tool.id)).toContain("direct_echo_0")
+      expect(reconnected.map((tool) => tool.id)).toContain("direct_echo_1")
+
+      yield* place.configure({ servers: {} })
+      yield* place.mcpTool.flush
+      const removed = yield* until(
+        "the registry to drop removed tools",
+        place.tools.list(),
+        (tools) => !tools.some((tool) => tool.id === "direct_echo_0"),
+      )
+      expect(removed.map((tool) => tool.id)).not.toContain("direct_echo_0")
+      expect(removed.map((tool) => tool.id)).not.toContain("direct_echo_1")
     }),
   )
 

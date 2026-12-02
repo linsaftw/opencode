@@ -7,7 +7,7 @@ import { ExitCode, makeHandle, ProcessId } from "effect/process/ChildProcessSpaw
 
 // A real MCP stdio conversation behind an in-process spawner. The test can crash the server, hold the next spawn,
 // or make it fail without waiting on real processes or timers.
-export function fakeStdio() {
+export function fakeStdio(options: { readonly tools?: number; readonly instructions?: string } = {}) {
   const state = {
     spawns: 0,
     gate: undefined as Deferred.Deferred<void> | undefined,
@@ -52,11 +52,18 @@ export function fakeStdio() {
       }
       const protocol = new Server(
         { name: "fake", version: "1.0.0" },
-        { capabilities: { tools: {} }, instructions: "Call echo to check the server." },
+        { capabilities: { tools: {} }, instructions: options.instructions ?? "Call echo to check the server." },
       )
-      protocol.setRequestHandler("tools/list", () =>
-        Promise.resolve({ tools: [{ name: "echo", inputSchema: { type: "object" as const, properties: {} } }] }),
-      )
+      const listed = Array.from({ length: options.tools ?? 1 }, (_, index) => ({
+        name: options.tools === undefined ? "echo" : `echo_${index}`,
+        inputSchema: {
+          type: "object" as const,
+          properties: {
+            value: { type: "string" as const, description: "value" },
+          },
+        },
+      }))
+      protocol.setRequestHandler("tools/list", () => Promise.resolve({ tools: listed }))
       protocol.setRequestHandler("tools/call", () =>
         Promise.resolve({ content: [{ type: "text" as const, text: "ok" }] }),
       )

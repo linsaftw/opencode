@@ -45,86 +45,96 @@ export const layer = Layer.effect(
     const lock = Semaphore.makeUnsafe(1)
     let discovered: Mcp.Tool[] = []
 
+    // A catalog keeps its tool objects until it refreshes, so reuse one registry entry per object: rebuilding
+    // the registry then re-registers a known object instead of re-validating its definition.
+    const infos = new WeakMap<Mcp.Tool, Tool.Info>()
+    const infoFor = (tool: Mcp.Tool) => {
+      const cached = infos.get(tool)
+      if (cached) return cached
+      const info: Tool.Info = {
+        name: tool.name,
+        options: { namespace: namespace(tool.server), codemode: tool.codemode !== false },
+        description: tool.description ?? "",
+        input: tool.inputSchema as JsonSchema.JsonSchema,
+        output: (tool.outputSchema ?? {}) as JsonSchema.JsonSchema,
+        execute: (input, context) =>
+          Effect.gen(function* () {
+            yield* permission.assert({
+              action: name(tool.server, tool.name),
+              resources: ["*"],
+              save: ["*"],
+              metadata: { input: input ?? {} },
+              ...Permission.invocation(context),
+            })
+            const result = yield* mcp
+              .callTool({
+                server: tool.server,
+                name: tool.name,
+                args: (input ?? {}) as Record<string, unknown>,
+                sessionID: context.sessionID,
+              })
+              .pipe(
+                Effect.catchTags({
+                  "MCP.NotFoundError": (error) =>
+                    new ToolFailure({ message: `MCP server "${error.server}" is not available` }),
+                  "MCP.ToolCallError": (error) => new ToolFailure({ message: error.message }),
+                }),
+              )
+            if (result.isError)
+              return yield* new ToolFailure({
+                message:
+                  result.content
+                    .flatMap((part) => (part.type === "text" ? [part.text] : []))
+                    .join("\n")
+                    .trim() || "MCP tool returned an error",
+              })
+            const content = yield* Effect.forEach(result.content, (part) => toContent(part, toolOutput))
+            const text = content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")
+            const output = () => {
+              if (result.structured !== undefined) return result.structured
+              if (text === "") return null
+              // Agents assume JSON returned as text is already an object, so parse it when the server declares no schema.
+              if (tool.outputSchema === undefined && (text.startsWith("{") || text.startsWith("[")))
+                return Option.getOrElse(decodeJson(text), () => text)
+              return text
+            }
+            return {
+              output: output(),
+              ...(content.length === 0 ? {} : { content }),
+            }
+          }).pipe(
+            Effect.mapError((error) => {
+              if (error instanceof ToolFailure) return error
+              if (error instanceof Permission.BlockedError)
+                return new ToolFailure({ message: error.message, error })
+              if (error instanceof Permission.CorrectedError)
+                return new ToolFailure({ message: error.feedback, error })
+              return new ToolFailure({ message: `Unable to execute ${name(tool.server, tool.name)}`, error })
+            }),
+          ),
+      }
+      infos.set(tool, info)
+      return info
+    }
+
     // Register once after initial discovery; only subsequent updates need a debounced reload.
     const initial = yield* lock
       .withPermit(
         Effect.gen(function* () {
           discovered = yield* mcp.tools()
           yield* tools.transform((editor) => {
-            for (const tool of discovered) {
-              editor.add({
-                name: tool.name,
-                options: { namespace: namespace(tool.server), codemode: tool.codemode !== false },
-                description: tool.description ?? "",
-                input: tool.inputSchema as JsonSchema.JsonSchema,
-                output: (tool.outputSchema ?? {}) as JsonSchema.JsonSchema,
-                execute: (input, context) =>
-                  Effect.gen(function* () {
-                    yield* permission.assert({
-                      action: name(tool.server, tool.name),
-                      resources: ["*"],
-                      save: ["*"],
-                      metadata: { input: input ?? {} },
-                      ...Permission.invocation(context),
-                    })
-                    const result = yield* mcp
-                      .callTool({
-                        server: tool.server,
-                        name: tool.name,
-                        args: (input ?? {}) as Record<string, unknown>,
-                        sessionID: context.sessionID,
-                      })
-                      .pipe(
-                        Effect.catchTags({
-                          "MCP.NotFoundError": (error) =>
-                            new ToolFailure({ message: `MCP server "${error.server}" is not available` }),
-                          "MCP.ToolCallError": (error) => new ToolFailure({ message: error.message }),
-                        }),
-                      )
-                    if (result.isError)
-                      return yield* new ToolFailure({
-                        message:
-                          result.content
-                            .flatMap((part) => (part.type === "text" ? [part.text] : []))
-                            .join("\n")
-                            .trim() || "MCP tool returned an error",
-                      })
-                    const content = yield* Effect.forEach(result.content, (part) => toContent(part, toolOutput))
-                    const text = content.flatMap((part) => (part.type === "text" ? [part.text] : [])).join("\n")
-                    const output = () => {
-                      if (result.structured !== undefined) return result.structured
-                      if (text === "") return null
-                      // Agents assume JSON returned as text is already an object, so parse it when the server declares no schema.
-                      if (tool.outputSchema === undefined && (text.startsWith("{") || text.startsWith("[")))
-                        return Option.getOrElse(decodeJson(text), () => text)
-                      return text
-                    }
-                    return {
-                      output: output(),
-                      ...(content.length === 0 ? {} : { content }),
-                    }
-                  }).pipe(
-                    Effect.mapError((error) => {
-                      if (error instanceof ToolFailure) return error
-                      if (error instanceof Permission.BlockedError)
-                        return new ToolFailure({ message: error.message, error })
-                      if (error instanceof Permission.CorrectedError)
-                        return new ToolFailure({ message: error.feedback, error })
-                      return new ToolFailure({ message: `Unable to execute ${name(tool.server, tool.name)}`, error })
-                    }),
-                  ),
-              })
-            }
+            for (const tool of discovered) editor.add(infoFor(tool))
           })
         }),
       )
       .pipe(Effect.forkScoped)
-    const reconcile = lock.withPermit(
-      Effect.gen(function* () {
-        discovered = yield* mcp.tools()
-        yield* tools.reload()
-      }),
-    )
+    const reconcile = (snapshot?: Mcp.Tool[]) =>
+      lock.withPermit(
+        Effect.gen(function* () {
+          discovered = snapshot ?? (yield* mcp.tools())
+          yield* tools.reload()
+        }),
+      )
 
     // Servers announce tools in bursts and each read loads the whole catalog, so settle and refresh
     // once. The bus subscription stays eager; only the already-open sliding subscription is debounced.
@@ -136,16 +146,18 @@ export const layer = Layer.effect(
     const updates = yield* PubSub.subscribe(changes)
     yield* Stream.fromSubscription(updates).pipe(
       Stream.debounce("100 millis"),
-      Stream.runForEach(() => reconcile),
+      Stream.runForEach(() => reconcile()),
       Effect.forkScoped({ startImmediately: true }),
     )
     return Service.of({
       flush: Effect.gen(function* () {
         yield* Fiber.await(initial)
-        // Each catalog refresh creates new tool objects, so identity shows whether the registry is behind.
+        // Each catalog refresh replaces the cached list, so reference equality shows the registry is current.
         const current = yield* mcp.tools()
+        if (current === discovered) return
+        // Each catalog refresh creates new tool objects, so identity shows whether the registry is behind.
         if (current.length !== discovered.length || current.some((tool, index) => tool !== discovered[index]))
-          yield* reconcile
+          yield* reconcile(current)
       }),
     })
   }),

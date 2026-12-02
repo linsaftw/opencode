@@ -295,7 +295,7 @@ const layer = Layer.effect(
         },
         add: (tool) => {
           const id = effectiveName(tool)
-          commit(editor, id, { ...tool, id })
+          commit(editor, id, { ...tool, id }, tool)
         },
         update: (id, update) => {
           const current = editor.tools.get(id)
@@ -529,15 +529,38 @@ const cloneOptions = (options: Tool.Options | undefined): Tool.Options | undefin
     ...(isRecord(options.codemode) ? { codemode: { ...options.codemode } } : {}),
   }
 
-/** Store a valid tool under its effective name, or record why it was skipped. */
-function commit(editor: Data, id: string, input: RegisteredTool) {
+/**
+ * Store a valid tool under its effective name, or record why it was skipped.
+ * `source` is the object a registry rebuild re-adds, so a known object reuses its compiled definition instead of
+ * validating the same schema again. Definition fields are compared, so an edited object is still compiled afresh.
+ */
+const registrations = new WeakMap<
+  Tool.Info,
+  { readonly fields: readonly unknown[]; readonly result: Result.Result<ToolDefinition, RegistrationError> }
+>()
+
+function commit(editor: Data, id: string, input: RegisteredTool, source: Tool.Info = input) {
   // JavaScript plugins may leave out `input` for a tool that takes none.
   const tool = {
     ...input,
     input: input.input === undefined || input.input === null ? {} : input.input,
     options: cloneOptions(input.options),
   }
-  const registered = register(id, tool)
+  // Every field the compiled definition reads: name and namespace feed `effectiveName`, and freeform is copied
+  // verbatim. Comparing them keeps a reused object from serving a definition built from its earlier fields.
+  const fields = [
+    input.name,
+    input.description,
+    input.input,
+    input.output,
+    input.freeform,
+    input.options?.namespace,
+    input.options?.codemode,
+  ] as const
+  const cached = registrations.get(source)
+  const registered =
+    cached && fields.every((field, index) => field === cached.fields[index]) ? cached.result : register(id, tool)
+  if (!cached || registered !== cached.result) registrations.set(source, { fields, result: registered })
   if (Result.isFailure(registered)) {
     editor.errors.push({
       kind: "tool",

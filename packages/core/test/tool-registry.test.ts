@@ -247,6 +247,32 @@ describe("Tool", () => {
     }),
   )
 
+  it.effect("reuses a registration's definition until its fields change", () =>
+    Effect.gen(function* () {
+      const service = yield* Tool.Service
+      const tool = { ...constant("body"), name: "echo", options: { codemode: false } }
+      yield* service.transform((editor) => editor.add(tool))
+      const definition = (yield* toolDefinitions(service)).find((item) => item.name === "echo")!
+
+      yield* service.reload()
+      expect((yield* toolDefinitions(service)).find((item) => item.name === "echo")).toBe(definition)
+
+      // The same object with edited fields compiles again instead of keeping the stale definition.
+      tool.description = "changed"
+      yield* service.reload()
+      const changed = (yield* toolDefinitions(service)).find((item) => item.name === "echo")!
+      expect(changed).not.toBe(definition)
+      expect(changed.description).toBe("changed")
+
+      // `freeform` reaches the compiled definition, so adding it to a reused object must recompile too.
+      tool.freeform = { type: "text", field: "text" }
+      yield* service.reload()
+      const freeform = (yield* toolDefinitions(service)).find((item) => item.name === "echo")!
+      expect(freeform).not.toBe(changed)
+      expect(freeform.freeform).toEqual({ type: "text", field: "text" })
+    }),
+  )
+
   it.effect("skips invalid updates without dropping the existing definition", () =>
     Effect.gen(function* () {
       const service = yield* Tool.Service
