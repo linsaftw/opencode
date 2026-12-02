@@ -8,13 +8,15 @@ import {
   append,
   completePrevious,
   groupRefs,
-  hasPart,
+  indexParts,
   messagePath,
+  partKey,
   partitionPending,
   partPath,
   projectEntries,
   type AppendPart,
   type CacheUsage,
+  type PartMembership,
   type PartRef,
   type ProjectionEntry,
   type SessionRow,
@@ -53,6 +55,7 @@ export function createSessionRows(
   const client = useClient()
   const config = useConfig()
   const [rows, setRows] = createStore<(SessionRow & { key?: string })[]>([])
+  let membership: PartMembership = new Map()
   const revertBoundary = () => data.session.get(sessionID())?.revert?.messageID
   const turnTokens = () => Boolean(config.data.debug?.turn_tokens)
   const verbosity = () => config.data.session?.verbosity ?? defaultVerbosity
@@ -101,6 +104,7 @@ export function createSessionRows(
         { key: "key" },
       ),
     )
+    membership = indexParts(rows)
   }
 
   function pendingPermissions() {
@@ -205,18 +209,17 @@ export function createSessionRows(
   const appendPart = (ref: PartRef, part: AppendPart) =>
     setRows(
       produce((draft) => {
-        if (!hasPart(draft, ref)) {
-          append(draft, ref, part, queuedStart(draft), verbosity())
+        const key = partKey(ref)
+        const existing = membership.get(key)
+        if (!existing) {
+          const row = append(draft, ref, part, queuedStart(draft), verbosity())
+          membership.set(key, row)
           return
         }
+        // A completed reasoning step closes the group that holds it. The membership lookup is
+        // fixed cost; a streaming delta for an existing part touches no other row.
         if (part.type !== "reasoning" || part.time?.completed === undefined) return
-        const row = draft.find(
-          (row) =>
-            row.type === "group" &&
-            row.kind === "reasoning" &&
-            groupRefs(row).some((item) => item.messageID === ref.messageID && item.partID === ref.partID),
-        )
-        if (row?.type === "group" && row.kind === "reasoning") row.completed = true
+        if (existing.type === "group" && existing.kind === "reasoning") existing.completed = true
       }),
     )
 

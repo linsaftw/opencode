@@ -113,12 +113,12 @@ export function append(
   part: AppendPart,
   index = rows.length,
   verbosity = defaultVerbosity,
-) {
+): SessionRow {
   const [node] = groupEntries<SessionEntry, GroupKind>([{ type: "part", ref }], () => partPath(part, verbosity))
   if (node.type === "entry") {
     completePrevious(rows, index)
     rows.splice(index, 0, node.entry)
-    return
+    return rows[index]
   }
   const previous = rows[index - 1]
   if (previous?.type === "group" && previous.kind === node.kind) {
@@ -131,7 +131,7 @@ export function append(
     previous.children = merged.children
     previous.size = merged.size
     if (part.type === "reasoning") previous.completed &&= part.time?.completed !== undefined
-    return
+    return previous
   }
   completePrevious(rows, index)
   rows.splice(
@@ -139,6 +139,7 @@ export function append(
     0,
     sessionGroup(node, node.kind === "reasoning" && part.type === "reasoning" && part.time?.completed !== undefined),
   )
+  return rows[index]
 }
 
 export function completePrevious(rows: SessionRow[], index = rows.length) {
@@ -175,10 +176,23 @@ export function partitionPending(rows: SessionRow[], pending: Set<string>) {
   })
 }
 
-export function hasPart(rows: SessionRow[], ref: PartRef) {
-  return rows.some((row) => {
-    if (row.type === "part") return row.ref.messageID === ref.messageID && row.ref.partID === ref.partID
-    if (row.type !== "group") return false
-    return groupRefs(row, true).some((item) => item.messageID === ref.messageID && item.partID === ref.partID)
-  })
+/**
+ * Fixed-cost lookup from a part reference to the run row that holds it. The transcript is
+ * append-only between rebuilds, so membership only changes when a part is first appended or
+ * when rows are rebuilt; streaming deltas for an existing part cost one map lookup.
+ */
+export function partKey(ref: PartRef) {
+  return `${ref.messageID}\u0000${ref.partID}`
+}
+
+export type PartMembership = Map<string, SessionRow>
+
+/** Rebuild membership from live rows. Structural change only, never a streaming delta. */
+export function indexParts(rows: readonly SessionRow[]): PartMembership {
+  const membership: PartMembership = new Map()
+  for (const row of rows) {
+    if (row.type === "part") membership.set(partKey(row.ref), row)
+    else if (row.type === "group") for (const ref of groupRefs(row, true)) membership.set(partKey(ref), row)
+  }
+  return membership
 }
