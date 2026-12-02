@@ -1,6 +1,6 @@
 export * as SessionStore from "./store.js"
 
-import { and, asc, desc, eq, gt, isNotNull, isNull, lt, notInArray, or, sql, type SQL } from "drizzle-orm"
+import { and, asc, desc, eq, gt, isNotNull, isNull, lt, lte, notInArray, or, sql, type SQL } from "drizzle-orm"
 import { Context, Effect, Layer, Schema } from "effect"
 import { Project } from "@opencode/schema/project"
 import { Workspace } from "@opencode/schema/workspace"
@@ -9,7 +9,7 @@ import { Database } from "../database/database.js"
 import { Bus } from "../bus.js"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { SessionHistory } from "./history.js"
-import { MessageDecodeError } from "./error.js"
+import { MessageDecodeError, MessageNotFoundError } from "./error.js"
 import { SessionMessage } from "./message.js"
 import { Session } from "@opencode/schema/session"
 import { SessionMessageTable, SessionTable } from "./sql.js"
@@ -52,12 +52,38 @@ export type MessagesInput = {
     id: SessionMessage.ID
     direction: "previous" | "next"
   }
+  /**
+   * Bounded window centred on an existing message id, returning at most
+   * `before + after + 1` rows in chronological order. Never scans from the
+   * start of the session. A missing anchor fails with `MessageNotFoundError`
+   * instead of an empty page, so a direct jump to a deleted message is explicit.
+   */
+  around?: {
+    id: SessionMessage.ID
+    /** Rows before the anchor. Defaults to 20. */
+    before?: number
+    /** Rows after the anchor. Defaults to 20. */
+    after?: number
+  }
+  /**
+   * Skip `session_part` rows and blob hydration so a page never loads large
+   * assistant part text or media. The message envelope is unchanged.
+   */
+  summary?: boolean
+  /**
+   * Trim the returned page from its far end until the serialized JSON fits this
+   * many bytes, always keeping at least one message. Keeps one oversized tool
+   * result from blowing the transport; use the full path for exact retrieval.
+   */
+  maxBytes?: number
 }
 
 export interface Interface {
   readonly get: (sessionID: Session.ID) => Effect.Effect<Session.Info | undefined>
   readonly list: (input?: ListInput) => Effect.Effect<Session.Info[]>
-  readonly messages: (input: MessagesInput) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
+  readonly messages: (
+    input: MessagesInput,
+  ) => Effect.Effect<SessionMessage.Info[], MessageDecodeError | MessageNotFoundError>
   readonly context: (sessionID: Session.ID) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
   /**
    * The newest completed, error-free assistant message above the sequence
@@ -72,7 +98,9 @@ export interface Interface {
     messageID: SessionMessage.ID,
   ) => Effect.Effect<{ readonly sessionID: Session.ID; readonly message: SessionMessage.Info } | undefined>
   /** {@link Interface.messages} for clients that fetch media themselves: files stored in `blob` stay `media:` refs. */
-  readonly messagesWithRefs: (input: MessagesInput) => Effect.Effect<SessionMessage.MediaInfo[], MessageDecodeError>
+  readonly messagesWithRefs: (
+    input: MessagesInput,
+  ) => Effect.Effect<SessionMessage.MediaInfo[], MessageDecodeError | MessageNotFoundError>
   /** {@link Interface.message} for clients that fetch media themselves. */
   readonly messageWithRefs: (
     messageID: SessionMessage.ID,
@@ -127,8 +155,43 @@ const layer = Layer.effect(
     const flushDurable = (sessionID: Session.ID) =>
       bus.buffer.pendingDurable(sessionID) ? bus.buffer.barrier(sessionID) : Effect.void
 
-    /** One page of a session's message rows, oldest first within the page when paging backwards. */
+    /**
+     * One page of a session's message rows.
+     * - Cursor paging keeps the requested `order` within the page.
+     * - `around` returns `before + 1 + after` rows in chronological order from
+     *   a keyset window anchored at the target row's seq; it never scans earlier
+     *   history and effectfully fails if the anchor no longer exists.
+     */
     const messageRows = Effect.fnUntraced(function* (input: MessagesInput) {
+      if (input.around) {
+        const anchor = yield* read
+          .select({ seq: SessionMessageTable.seq })
+          .from(SessionMessageTable)
+          .where(and(eq(SessionMessageTable.session_id, input.sessionID), eq(SessionMessageTable.id, input.around.id)))
+          .get()
+          .pipe(Effect.orDie)
+        if (!anchor) return yield* new MessageNotFoundError({ sessionID: input.sessionID, messageID: input.around.id })
+        const before = input.around.before ?? 20
+        const after = input.around.after ?? 20
+        // Two bounded keyset scans meet at the anchor; neither walks from seq 0.
+        const head = yield* read
+          .select()
+          .from(SessionMessageTable)
+          .where(and(eq(SessionMessageTable.session_id, input.sessionID), lte(SessionMessageTable.seq, anchor.seq)))
+          .orderBy(desc(SessionMessageTable.seq))
+          .limit(before + 1)
+          .all()
+          .pipe(Effect.orDie)
+        const tail = yield* read
+          .select()
+          .from(SessionMessageTable)
+          .where(and(eq(SessionMessageTable.session_id, input.sessionID), gt(SessionMessageTable.seq, anchor.seq)))
+          .orderBy(asc(SessionMessageTable.seq))
+          .limit(after)
+          .all()
+          .pipe(Effect.orDie)
+        return [...head.toReversed(), ...tail]
+      }
       const direction = input.cursor?.direction ?? "next"
       const requestedOrder = input.order ?? "desc"
       const order = direction === "previous" ? (requestedOrder === "asc" ? "desc" : "asc") : requestedOrder
@@ -162,6 +225,28 @@ const layer = Layer.effect(
       const rows = yield* (input.limit === undefined ? query.all() : query.limit(input.limit).all()).pipe(Effect.orDie)
       return direction === "previous" ? rows.toReversed() : rows
     })
+
+    /**
+     * Caps a decoded page to `maxBytes` of serialized JSON by dropping messages
+     * from the trailing end, always keeping one. The client can fetch the rest
+     * by cursor; exact retrieval uses the full path.
+     */
+    const capBytes = <M extends SessionMessage.Info | SessionMessage.MediaInfo>(
+      messages: M[],
+      maxBytes: number | undefined,
+    ) => {
+      if (maxBytes === undefined) return messages
+      let total = 0
+      const kept: M[] = []
+      for (const message of messages) {
+        const size = Buffer.byteLength(JSON.stringify(message))
+        if (kept.length > 0 && total + size > maxBytes) break
+        total += size
+        kept.push(message)
+      }
+      if (kept.length === messages.length) return messages
+      return kept
+    }
 
     const messageRow = (messageID: SessionMessage.ID) =>
       read.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID)).get().pipe(Effect.orDie)
@@ -216,13 +301,23 @@ const layer = Layer.effect(
       }),
       messages: Effect.fn("SessionStore.messages")(function* (input) {
         yield* flushDurable(input.sessionID)
-        const messages = yield* SessionHistory.decodeMessageRows(read, yield* messageRows(input))
-        return LiveToolMetadata.overlayAll(withBuffered(input.sessionID, messages))
+        const rows = yield* messageRows(input)
+        // Summary reads skip part rows and blob hydration so a page never loads large
+        // assistant text or media; the envelope is decoded exactly as the full path does.
+        const messages = input.summary
+          ? yield* Effect.forEach(rows, (row) => SessionHistory.decodeMessageRow(row), { concurrency: 1 })
+          : yield* SessionHistory.decodeMessageRows(read, rows)
+        const capped = capBytes(withBuffered(input.sessionID, messages), input.maxBytes)
+        return LiveToolMetadata.overlayAll(capped)
       }),
       messagesWithRefs: Effect.fn("SessionStore.messagesWithRefs")(function* (input) {
         yield* flushDurable(input.sessionID)
-        const messages = yield* SessionHistory.decodeMessageRowsWithRefs(read, yield* messageRows(input))
-        return LiveToolMetadata.overlayAll(withBuffered(input.sessionID, messages))
+        const rows = yield* messageRows(input)
+        const messages = input.summary
+          ? yield* Effect.forEach(rows, (row) => SessionHistory.decodeMessageRow(row), { concurrency: 1 })
+          : yield* SessionHistory.decodeMessageRowsWithRefs(read, rows)
+        const capped = capBytes(withBuffered(input.sessionID, messages), input.maxBytes)
+        return LiveToolMetadata.overlayAll(capped)
       }),
       context: Effect.fn("SessionStore.context")((sessionID) =>
         SessionHistory.load(read, sessionID, "latest").pipe(

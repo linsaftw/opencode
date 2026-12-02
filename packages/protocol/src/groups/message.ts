@@ -1,9 +1,9 @@
 import { Session } from "@opencode/schema/session"
 import { SessionMessage } from "@opencode/schema/session-message"
 import { Location } from "@opencode/schema/location"
-import { Schema, Struct } from "effect"
+import { Schema, SchemaGetter, Struct } from "effect"
 import { HttpApiEndpoint, HttpApiGroup, OpenApi } from "effect/http-api"
-import { InvalidCursorError, SessionNotFoundError, UnknownError } from "../errors.js"
+import { InvalidCursorError, MessageNotFoundError, SessionNotFoundError, UnknownError } from "../errors.js"
 
 // Keyed by message type so a new message type cannot be left out of the filter.
 const MessageTypes = {
@@ -33,6 +33,39 @@ export const SessionMessagesQuery = Schema.Struct({
     Schema.String.annotate({
       description:
         "Opaque pagination cursor returned as cursor.previous or cursor.next in the previous response. Do not combine with order.",
+    }),
+  ),
+  around: Schema.optional(
+    Schema.String.annotate({
+      description:
+        "Message ID to centre a bounded window on. Returns an explicit 404 when the message no longer exists. Do not combine with cursor.",
+    }),
+  ),
+  before: Schema.optional(
+    Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(100)).annotate({
+      description: "With around, the maximum messages strictly before the anchor. Defaults to 20.",
+    }),
+  ),
+  after: Schema.optional(
+    Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(0), Schema.isLessThanOrEqualTo(100)).annotate({
+      description: "With around, the maximum messages strictly after the anchor. Defaults to 20.",
+    }),
+  ),
+  summary: Schema.optional(
+    Schema.Literals(["true", "false"]).pipe(
+      Schema.decodeTo(Schema.Boolean, {
+        decode: SchemaGetter.transform((value) => value === "true"),
+        encode: SchemaGetter.transform((value): "true" | "false" => (value ? "true" : "false")),
+      }),
+    ).annotate({
+      description:
+        "When true, omit assistant part text and media from each message so a page stays small. The envelope shape is unchanged.",
+    }),
+  ),
+  maxBytes: Schema.optional(
+    Schema.NumberFromString.check(Schema.isInt(), Schema.isGreaterThanOrEqualTo(1024)).annotate({
+      description:
+        "Trim the page from its far end until the serialized JSON fits this many bytes, keeping at least one message.",
     }),
   ),
   type: Schema.optional(Schema.Literals(Object.keys(MessageTypes) as ReadonlyArray<SessionMessage.Type>)).annotate({
@@ -106,7 +139,7 @@ export const MessageGroup = HttpApiGroup.make("server.message")
         data: Schema.Array(PublicSessionMessage),
         cursor: MessagesCursor,
       }).annotate({ identifier: "SessionMessagesResponse" }),
-      error: [InvalidCursorError, SessionNotFoundError, UnknownError],
+      error: [InvalidCursorError, MessageNotFoundError, SessionNotFoundError, UnknownError],
     }).annotateMerge(
       OpenApi.annotations({
         identifier: "session.message.list",

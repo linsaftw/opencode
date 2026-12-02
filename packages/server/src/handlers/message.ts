@@ -7,7 +7,7 @@ import { Api } from "../api"
 import { wantsMediaRefs } from "../media-uri"
 import { InvalidCursorError } from "@opencode/protocol/errors"
 import { SessionMediaMessagesResponse } from "@opencode/protocol/groups/message"
-import { failedMessageDecode, missingSession } from "./session-error"
+import { failedMessageDecode, missingMessage, missingSession } from "./session-error"
 
 const DefaultMessagesLimit = 50
 
@@ -37,6 +37,8 @@ export const MessageHandler = HttpApiBuilder.group(Api, "server.message", (handl
       Effect.fn(function* (ctx) {
         if (ctx.query.cursor && ctx.query.order !== undefined)
           return yield* new InvalidCursorError({ message: "Cursor cannot be combined with order" })
+        if (ctx.query.cursor && ctx.query.around !== undefined)
+          return yield* new InvalidCursorError({ message: "Cursor cannot be combined with around" })
         const decoded = ctx.query.cursor
           ? (Option.getOrUndefined(cursor.decode(ctx.query.cursor)) ??
             (yield* new InvalidCursorError({ message: "Invalid cursor" })))
@@ -48,6 +50,12 @@ export const MessageHandler = HttpApiBuilder.group(Api, "server.message", (handl
           order,
           type: ctx.query.type,
           cursor: decoded ? { id: decoded.id, direction: decoded.direction } : undefined,
+          around:
+            ctx.query.around === undefined
+              ? undefined
+              : { id: SessionMessage.ID.make(ctx.query.around), before: ctx.query.before, after: ctx.query.after },
+          summary: ctx.query.summary,
+          maxBytes: ctx.query.maxBytes,
         }
         const page = <Message extends { readonly id: SessionMessage.ID }>(messages: ReadonlyArray<Message>) => {
           const first = messages[0]
@@ -60,21 +68,17 @@ export const MessageHandler = HttpApiBuilder.group(Api, "server.message", (handl
             },
           }
         }
-        if (wantsMediaRefs(ctx.request)) {
-          const messages = yield* session
-            .messagesWithRefs(input)
-            .pipe(
-              Effect.catchTag("Session.NotFoundError", missingSession),
-              Effect.catchTag("Session.MessageDecodeError", failedMessageDecode),
-            )
-          return yield* HttpServerResponse.schemaJson(SessionMediaMessagesResponse)(page(messages)).pipe(Effect.orDie)
-        }
-        const messages = yield* session
-          .messages(input)
-          .pipe(
+        const catchErrors = <A>(effect: Effect.Effect<A, Session.NotFoundError | Session.MessageDecodeError | Session.MessageNotFoundError>) =>
+          effect.pipe(
             Effect.catchTag("Session.NotFoundError", missingSession),
             Effect.catchTag("Session.MessageDecodeError", failedMessageDecode),
+            Effect.catchTag("Session.MessageNotFoundError", (error) => missingMessage(error)),
           )
+        if (wantsMediaRefs(ctx.request)) {
+          const messages = yield* catchErrors(session.messagesWithRefs(input))
+          return yield* HttpServerResponse.schemaJson(SessionMediaMessagesResponse)(page(messages)).pipe(Effect.orDie)
+        }
+        const messages = yield* catchErrors(session.messages(input))
         return page(messages)
       }),
     )

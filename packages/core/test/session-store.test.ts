@@ -588,4 +588,90 @@ describe("SessionStore", () => {
       expect(yield* store.lastAssistantAfter({ sessionID, afterSeq: 9 })).toBeUndefined()
     }),
   )
+
+  it.effect("around returns a bounded window centred on an anchor without scanning earlier history", () =>
+    Effect.gen(function* () {
+      const sessionID = Session.ID.make("ses_around")
+      const bus = yield* seedSessions([{ id: sessionID, updated: 0 }])
+      const store = yield* SessionStore.Service
+      // Four hundred synthetic rows: open at the middle and prove the window is bounded.
+      yield* Effect.forEach(
+        Array.from({ length: 400 }, (_, index) => index),
+        (index) =>
+          bus.replay({
+            id: Event.ID.make(`evt_around_${index}`),
+            created: index + 1,
+            aggregateID: sessionID,
+            seq: index + 2,
+            type: Bus.versionedType(SessionEvent.Synthetic.type, 1),
+            data: { sessionID, text: `row ${index}` },
+          }),
+      )
+      const anchor = SessionMessage.ID.fromEvent("evt_around_200")
+      const window = yield* store.messages({ sessionID, around: { id: anchor, before: 2, after: 2 } })
+      expect(window).toHaveLength(5)
+      expect(window.map((message) => message.id)).toEqual([
+        expect.any(String),
+        expect.any(String),
+        anchor,
+        expect.any(String),
+        expect.any(String),
+      ])
+      // Chronological order around the anchor.
+      const seqs = window.map((message) => (message.type === "synthetic" ? message.text : ""))
+      expect(seqs).toEqual(["row 198", "row 199", "row 200", "row 201", "row 202"])
+    }),
+  )
+
+  it.effect("around fails explicitly when the anchor no longer exists", () =>
+    Effect.gen(function* () {
+      const sessionID = Session.ID.make("ses_around_missing")
+      const bus = yield* seedSessions([{ id: sessionID, updated: 0 }])
+      const store = yield* SessionStore.Service
+      yield* bus.replay({
+        id: Event.ID.make("evt_present"),
+        created: 1,
+        aggregateID: sessionID,
+        seq: 2,
+        type: Bus.versionedType(SessionEvent.Synthetic.type, 1),
+        data: { sessionID, text: "present" },
+      })
+      const error = yield* store
+        .messages({ sessionID, around: { id: SessionMessage.ID.make("msg_missing_anchor") } })
+        .pipe(Effect.flip)
+      expect(error._tag).toBe("Session.MessageNotFoundError")
+    }),
+  )
+
+  it.effect("summary pages omit assistant part text while the legacy full page keeps it", () =>
+    Effect.gen(function* () {
+      const sessionID = Session.ID.make("ses_summary")
+      yield* seedSessions([{ id: sessionID, updated: 0 }])
+      const store = yield* SessionStore.Service
+      yield* insertAssistant({ sessionID, id: "msg_big", seq: 2, text: "a very large tool payload", completed: true })
+      const full = yield* store.messages({ sessionID, order: "asc" })
+      expect(full[0]).toMatchObject({ content: [{ type: "text", text: "a very large tool payload" }] })
+      const summary = yield* store.messages({ sessionID, order: "asc", summary: true })
+      expect(summary[0]).toMatchObject({ id: "msg_big", content: [] })
+    }),
+  )
+
+  it.effect("maxBytes trims a page from its trailing end but keeps at least one message", () =>
+    Effect.gen(function* () {
+      const sessionID = Session.ID.make("ses_max_bytes")
+      yield* seedSessions([{ id: sessionID, updated: 0 }])
+      const store = yield* SessionStore.Service
+      yield* Effect.forEach([2, 3, 4, 5], (seq, index) =>
+        insertAssistant({ sessionID, id: `msg_bytes_${index}`, seq, text: "x".repeat(200), completed: true }),
+      )
+      const all = yield* store.messages({ sessionID, order: "asc" })
+      expect(all.length).toBe(4)
+      const capped = yield* store.messages({ sessionID, order: "asc", maxBytes: 300 })
+      expect(capped.length).toBeGreaterThanOrEqual(1)
+      expect(capped.length).toBeLessThan(all.length)
+      // Always keeps the first message even when it alone exceeds the cap.
+      const single = yield* store.messages({ sessionID, order: "asc", maxBytes: 1 })
+      expect(single.length).toBe(1)
+    }),
+  )
 })

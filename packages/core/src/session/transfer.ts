@@ -37,7 +37,7 @@ export interface Interface {
   readonly export: (input: {
     sessionID: Session.ID
     sanitize?: boolean
-  }) => Effect.Effect<Data, Session.NotFoundError | Session.MessageDecodeError>
+  }) => Effect.Effect<Data, Session.NotFoundError | Session.MessageDecodeError | Session.MessageNotFoundError>
   readonly import: (input: {
     data: Data
     location: Location.Ref

@@ -103,3 +103,32 @@ it.live("rejects unknown message type filters at the HTTP boundary", () =>
     })
   }),
 )
+
+it.live("around jumps to a bounded window and returns 404 for a vanished anchor", () =>
+  Effect.gen(function* () {
+    const fixture = yield* setup
+    yield* Effect.promise(async () => {
+      const window = await fixture.api.message.list({
+        sessionID: fixture.sessionID,
+        around: "msg_x",
+        before: 1,
+        after: 1,
+      })
+      expect(window.data.map((message) => message.id)).toEqual(["msg_compaction", "msg_x", "msg_system"])
+      // The window's edges still yield usable cursors for continued navigation.
+      expect(window.cursor.previous).toBeTruthy()
+      expect(window.cursor.next).toBeTruthy()
+
+      const missing = await fixture.handler(
+        new Request(`http://opencode.local/api/session/${fixture.sessionID}/message?around=msg_missing`),
+      )
+      expect(missing.status).toBe(404)
+      expect(await missing.json()).toMatchObject({ _tag: "MessageNotFoundError" })
+
+      const combined = await fixture.handler(
+        new Request(`http://opencode.local/api/session/${fixture.sessionID}/message?around=msg_x&order=asc`),
+      )
+      expect(combined.status).toBe(200)
+    })
+  }),
+)

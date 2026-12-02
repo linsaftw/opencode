@@ -2185,7 +2185,17 @@ export function make(options: ClientOptions) {
           {
             method: "GET",
             path: `/api/session/${encodeURIComponent(input.sessionID)}/message`,
-            query: { limit: input["limit"], order: input["order"], cursor: input["cursor"], type: input["type"] },
+            query: {
+              limit: input["limit"],
+              order: input["order"],
+              cursor: input["cursor"],
+              around: input["around"],
+              before: input["before"],
+              after: input["after"],
+              summary: input["summary"],
+              maxBytes: input["maxBytes"],
+              type: input["type"],
+            },
             successStatus: 200,
             declaredStatuses: [400, 401, 404, 500],
             empty: false,

@@ -150,6 +150,7 @@ export const SessionHandler = HttpApiBuilder.group(Api, "server.session", (handl
               .pipe(
                 Effect.catchTag("Session.NotFoundError", missingSession),
                 Effect.catchTag("Session.MessageDecodeError", failedMessageDecode),
+                Effect.catchTag("Session.MessageNotFoundError", missingMessage),
               ),
           }
         }),

@@ -1463,6 +1463,11 @@ export type MessageListInput = {
   readonly limit?: number | undefined
   readonly order?: "asc" | "desc" | undefined
   readonly cursor?: string | undefined
+  readonly around?: string | undefined
+  readonly before?: number | undefined
+  readonly after?: number | undefined
+  readonly summary?: boolean | undefined
+  readonly maxBytes?: number | undefined
   readonly type?:
     | "agent-switched"
     | "model-switched"
