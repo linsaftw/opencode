@@ -281,6 +281,102 @@ const rememberDecodedRows = (db: object, sessionID: SessionSchema.ID, next: Map<
   if (!oldest.done) sessions.delete(oldest.value)
 }
 
+/**
+ * Authoritative per-Session change gate. `event_sequence.seq` advances on every durable Session event and every
+ * projector write happens inside one of those commits, so it is the per-Session revision. `total_changes()` catches
+ * same-connection writes that bypass the bus (raw SQL, migrations), and `data_version` catches another connection or
+ * external process committing to the file. A matching gate proves the Session window is byte-identical to the last
+ * full read, so the refreshed entries can be returned without touching message or part rows.
+ */
+type RevisionGate = { readonly seq: number | null; readonly changes: number; readonly dataVersion: number }
+
+const readRevisionGate = Effect.fnUntraced(function* (db: DatabaseService, sessionID: SessionSchema.ID) {
+  const row = yield* db
+    .get<{ seq: number | null; changes: number; dataVersion: number }>(
+      sql`SELECT (SELECT seq FROM event_sequence WHERE aggregate_id = ${sessionID}) AS seq, total_changes() AS changes, (SELECT data_version FROM pragma_data_version) AS dataVersion`,
+    )
+    .pipe(Effect.orDie)
+  return { seq: row?.seq ?? null, changes: row?.changes ?? 0, dataVersion: row?.dataVersion ?? 0 } satisfies RevisionGate
+})
+
+const sameGate = (a: RevisionGate, b: RevisionGate) =>
+  a.seq === b.seq && a.changes === b.changes && a.dataVersion === b.dataVersion
+
+const variantOf = (boundary: Boundary, before?: number) =>
+  `${typeof boundary === "string" ? boundary : `${boundary.providerID}::${boundary.id}`}\u0000${before ?? ""}`
+
+type CachedHistory = {
+  readonly gate: RevisionGate
+  readonly entries: ReadonlyArray<DecodedEntry>
+  readonly bytes: number
+}
+
+/**
+ * Final filtered entries per Database and Session variant, so an unchanged warm read returns them without reading a
+ * single message or part row. Byte-bounded LRU across Sessions and boundaries: a large-tool-output Session cannot pin
+ * unbounded memory. Only full successful reads populate it; a changed gate or eviction forces the authoritative read.
+ */
+const historyCache = new WeakMap<
+  object,
+  { sessions: Map<SessionSchema.ID, Map<string, CachedHistory>>; bytes: number }
+>()
+const historyByteBudget = 32 * 1024 * 1024
+
+/** Evicts whole Sessions oldest-first until the byte budget holds; `rememberHistory` keeps the count capped separately. */
+const trimHistoryBytes = (store: { sessions: Map<SessionSchema.ID, Map<string, CachedHistory>>; bytes: number }) => {
+  while (store.bytes > historyByteBudget) {
+    const oldest = store.sessions.keys().next()
+    if (oldest.done) return
+    for (const cached of store.sessions.get(oldest.value)!.values()) store.bytes -= cached.bytes
+    store.sessions.delete(oldest.value)
+  }
+}
+
+const rememberHistory = (
+  db: object,
+  sessionID: SessionSchema.ID,
+  variant: string,
+  gate: RevisionGate,
+  entries: ReadonlyArray<DecodedEntry>,
+  bytes: number,
+) => {
+  const store = historyCache.get(db) ?? { sessions: new Map(), bytes: 0 }
+  historyCache.set(db, store)
+  const variants = store.sessions.get(sessionID) ?? new Map<string, CachedHistory>()
+  store.sessions.delete(sessionID)
+  store.sessions.set(sessionID, variants)
+  const previous = variants.get(variant)
+  if (previous) store.bytes -= previous.bytes
+  variants.delete(variant)
+  variants.set(variant, { gate, entries, bytes })
+  store.bytes += bytes
+  trimHistoryBytes(store)
+  while (store.sessions.size > decodedSessionLimit) {
+    const oldest = store.sessions.keys().next()
+    if (oldest.done) return
+    for (const cached of store.sessions.get(oldest.value)!.values()) store.bytes -= cached.bytes
+    store.sessions.delete(oldest.value)
+  }
+}
+
+const lookupHistory = (
+  db: object,
+  sessionID: SessionSchema.ID,
+  variant: string,
+  gate: RevisionGate,
+): ReadonlyArray<DecodedEntry> | undefined => {
+  const store = historyCache.get(db)
+  const variants = store?.sessions.get(sessionID)
+  const cached = variants?.get(variant)
+  if (!store || !variants || !cached || !sameGate(cached.gate, gate)) return undefined
+  // Touch for LRU: move the Session and this variant to the most-recently-used end.
+  store.sessions.delete(sessionID)
+  store.sessions.set(sessionID, variants)
+  variants.delete(variant)
+  variants.set(variant, cached)
+  return cached.entries
+}
+
 const messageEntries = Effect.fnUntraced(function* (
   db: DatabaseService,
   sessionID: SessionSchema.ID,
@@ -290,6 +386,13 @@ const messageEntries = Effect.fnUntraced(function* (
   ReadonlyArray<{ readonly seq: number; readonly message: SessionMessage.Info }>,
   MessageDecodeError
 > {
+  // A gate that matches the last full read proves nothing changed: return the immutable array without touching
+  // message or part rows. Falls through to the authoritative read on any change (append, in-place patch, external
+  // write, rollback, compaction, revert, fork, deletion) rather than risk a stale transcript.
+  const variant = variantOf(boundary, before)
+  const gate = yield* readRevisionGate(db, sessionID)
+  const cached = lookupHistory(db, sessionID, variant, gate)
+  if (cached) return cached
   // The latest compaction is resolved inside the same statement: rows start at it, and `compaction` carries its seq
   // (null when there is none). A compaction row is itself in the result, so `rows[0]` is non-empty iff one exists.
   const latest = latestCompactionQuery(db, sessionID, boundary, before)
@@ -335,7 +438,11 @@ const messageEntries = Effect.fnUntraced(function* (
     readonly key: string
     readonly row: typeof SessionMessageTable.$inferSelect
   }> = []
+  // Retained size is the stored text this read materialized; the decoded entries keep roughly that much alive.
+  let retainedBytes = 0
   for (const [index, row] of rows.entries()) {
+    const parts = partsByMessage.get(row.id)
+    retainedBytes += row.data.length + (parts ? parts.reduce((total, part) => total + part.length, 0) : 0) + 64
     const key = cacheKey(row)
     const hit = previous?.get(row.id)
     if (hit?.key === key) {
@@ -344,7 +451,6 @@ const messageEntries = Effect.fnUntraced(function* (
       continue
     }
     const data = JSON.parse(row.data) as Record<string, unknown>
-    const parts = partsByMessage.get(row.id)
     if (row.type === "assistant" && parts && parts.length > 0) {
       const inline = "content" in data ? data.content : undefined
       const parsedParts = parts.map((part) => JSON.parse(part))
@@ -380,12 +486,14 @@ const messageEntries = Effect.fnUntraced(function* (
   // update clears the state, so the next baseline is rendered fresh and covers every surviving update.
   const epoch = (yield* InstructionState.epochStart(db, sessionID)) ?? Number.POSITIVE_INFINITY
   // Skipped native checkpoints are not textual summaries. Their original transcript remains available.
-  return entries.filter(
+  const final = entries.filter(
     (entry) =>
       !(entry.message.type === "system" && native && entry.seq < native.seq) &&
       !(entry.message.type === "system" && entry.message.metadata?.notice === "instructions" && entry.seq < epoch) &&
       replayable(entry.message, boundary),
   )
+  rememberHistory(db, sessionID, variant, gate, final, retainedBytes)
+  return final
 })
 
 /**
