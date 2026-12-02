@@ -129,6 +129,25 @@ describe("goal plugin waiting", () => {
     }),
   )
 
+  it.effect("pauses a goal adopted from an earlier process that nothing wakes after the restart", () =>
+    Effect.gen(function* () {
+      const plugin = yield* run({
+        id: "goal-earlier-idle",
+        objective: "Ship the release",
+        status: "active",
+        rounds: 1,
+        maxRounds: 50,
+        boot: "an-earlier-process",
+        updatedAt: 0,
+      })
+
+      // The re-arm must start the wait; nothing else will wake a Session adopted after a restart.
+      expect(plugin.goal()).toMatchObject({ status: "active" })
+      yield* TestClock.adjust(GoalPlugin.WAIT_LIMIT)
+      expect(plugin.goal()).toMatchObject({ status: "paused" })
+    }),
+  )
+
   it.effect("pauses a goal that sits idle past the limit, and not while the Session keeps running", () =>
     Effect.gen(function* () {
       const plugin = yield* run()

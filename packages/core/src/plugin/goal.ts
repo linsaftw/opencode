@@ -334,7 +334,9 @@ export const Plugin = define({
             if (Option.isNone(session)) return yield* ctx.storage.remove(entry.key)
             const goal = Option.getOrUndefined(decodeState(entry.value))
             if (goal?.status !== "active" || goal.boot === boot()) return
-            yield* write(session.value.id, { ...goal, boot: boot() })
+            if (!(yield* replace(session.value.id, goal, { ...goal, boot: boot() }))) return
+            // Nothing may wake this Session after a restart, so start the wait that pauses it if it stays idle.
+            yield* watch(session.value.id)
           }),
         { discard: true },
       )
