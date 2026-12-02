@@ -3,13 +3,20 @@ import path from "path"
 import { Cause, Clock, Duration, Effect, Exit, Fiber, Layer, Scope, Stream } from "effect"
 import { TestClock } from "effect/testing"
 import { Credential } from "@opencode/core/credential"
+import { CredentialTable } from "@opencode/core/credential/sql"
+import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
 import { makeGlobalNode } from "@opencode/util/effect/app-node"
 import { LayerNode } from "@opencode/util/effect/layer-node"
 import { Bus } from "@opencode/core/bus"
 import { Integration } from "@opencode/core/integration"
+import { IntegrationConnection } from "@opencode/core/integration/connection"
+import { Location } from "@opencode/core/location"
+import { Provider } from "@opencode/core/provider"
+import { AbsolutePath } from "@opencode/core/schema"
 import { State } from "@opencode/core/state"
 import { withEnv } from "./fixture/env"
+import { location } from "./fixture/location"
 import { tmpdirScoped } from "./fixture/tmpdir"
 import { trackSleeps } from "./lib/clock"
 import { eventually } from "./lib/eventually"
@@ -23,6 +30,7 @@ const failingCredentialNode = makeGlobalNode({
     Credential.Service.of({
       refresh: () => Effect.die("unused Credential.refresh"),
       all: () => Effect.succeed([]),
+      summary: () => Effect.succeed([]),
       list: () => Effect.succeed([]),
       get: () => Effect.undefined,
       create: () => Effect.die(new Error("credential persistence failed")),
@@ -757,6 +765,150 @@ describe("Integration", () => {
       }),
     )
   })
+})
+
+// Availability is a narrow projection of what `list()` reports. Deriving it independently is only
+// correct while both read the same source data, so this matrix mutates each source and compares.
+const reference = (info: readonly Integration.Info[]) =>
+  info.map((integration) => ({
+    id: integration.id,
+    count: integration.connections.length,
+    first: IntegrationConnection.key(integration.connections[0]),
+  }))
+
+const availabilityIt = testEffect(
+  AppNodeBuilder.build(LayerNode.group([Provider.node, Integration.node, Credential.node, Database.node, Bus.node]), [
+    Location.node.replace(
+      Layer.succeed(
+        Location.Service,
+        Location.Service.of(location({ directory: AbsolutePath.make("/test/availability") })),
+      ),
+    ),
+  ]),
+)
+
+describe("Integration availability", () => {
+  availabilityIt.effect("matches the list projection across credential and definition changes", () => {
+    const integrationID = Integration.ID.make("acme")
+    return withEnv({ INTEGRATION_TEST_AVAILABILITY_KEY: undefined }, () =>
+      Effect.gen(function* () {
+        const integrations = yield* Integration.Service
+        const providers = yield* Provider.Service
+        const credentials = yield* Credential.Service
+        const db = (yield* Database.Service).db
+
+        yield* integrations.transform((editor) => {
+          editor.method.update({ integrationID, method: { type: "env", names: ["INTEGRATION_TEST_AVAILABILITY_KEY"] } })
+        })
+        yield* providers.transform((editor) => {
+          editor.update(Provider.ID.make("acme"), (provider) => (provider.integrationID = integrationID))
+        })
+
+        const verify = () =>
+          Effect.gen(function* () {
+            const expected = reference(yield* integrations.list())
+            expect(yield* integrations.availability()).toEqual(expected)
+            return expected
+          })
+
+        expect(yield* verify()).toHaveLength(1)
+
+        // credential add
+        const first = yield* credentials.create({
+          integrationID,
+          value: Credential.Key.make({ type: "key", key: "one" }),
+        })
+        expect(yield* verify()).toEqual([{ id: integrationID, count: 1, first: `credential:${first.id}` }])
+        expect((yield* providers.available()).map((provider) => provider.id)).toEqual([Provider.ID.make("acme")])
+
+        // a secret-only update keeps the same connection identity (OAuth refresh shape)
+        yield* credentials.update(first.id, {
+          value: Credential.OAuth.make({
+            type: "oauth",
+            methodID: Integration.MethodID.make("oauth"),
+            access: "new",
+            refresh: "new",
+            expires: 0,
+          }),
+        })
+        expect(yield* verify()).toEqual([{ id: integrationID, count: 1, first: `credential:${first.id}` }])
+
+        // credential add, then account switch
+        const second = yield* credentials.create({
+          integrationID,
+          value: Credential.Key.make({ type: "key", key: "two" }),
+          label: "second",
+        })
+        yield* credentials.activate(first.id)
+        expect(yield* verify()).toEqual([{ id: integrationID, count: 2, first: `credential:${first.id}` }])
+
+        // credential remove falls back to the remaining connection, then to nothing
+        yield* integrations.connection.remove(first.id)
+        expect(yield* verify()).toEqual([{ id: integrationID, count: 1, first: `credential:${second.id}` }])
+        yield* integrations.connection.remove(second.id)
+        expect(yield* verify()).toEqual([{ id: integrationID, count: 0, first: undefined }])
+        expect((yield* providers.available()).map((provider) => provider.id)).toEqual([])
+
+        // environment change
+        process.env.INTEGRATION_TEST_AVAILABILITY_KEY = "env-secret"
+        expect(yield* verify()).toEqual([
+          { id: integrationID, count: 1, first: "env:INTEGRATION_TEST_AVAILABILITY_KEY" },
+        ])
+        delete process.env.INTEGRATION_TEST_AVAILABILITY_KEY
+        expect(yield* verify()).toEqual([{ id: integrationID, count: 0, first: undefined }])
+
+        // external process write bypassing the service: the next read observes the row
+        const externalID = Credential.ID.make("cred_external_write")
+        yield* db
+          .insert(CredentialTable)
+          .values({
+            id: externalID,
+            integration_id: integrationID,
+            label: "external",
+            value: Credential.Key.make({ type: "key", key: "external" }),
+            active: true,
+          })
+          .run()
+        expect(yield* verify()).toEqual([{ id: integrationID, count: 1, first: `credential:${externalID}` }])
+        expect((yield* providers.available()).map((provider) => provider.id)).toEqual([Provider.ID.make("acme")])
+
+        // plugin change: a definition registered by a plugin appears while its scope lives, then leaves
+        const pluginID = Integration.ID.make("plugin-integration")
+        const scope = yield* Scope.fork(yield* Scope.Scope)
+        yield* integrations
+          .transform((editor) => editor.update(pluginID, (integration) => (integration.name = "Plugin")))
+          .pipe(Scope.provide(scope))
+        expect((yield* verify()).toSorted((a, b) => a.id.localeCompare(b.id))).toEqual(
+          [
+            { id: integrationID, count: 1, first: `credential:${externalID}` },
+            { id: pluginID, count: 0, first: undefined },
+          ].toSorted((a, b) => a.id.localeCompare(b.id)),
+        )
+        yield* Scope.close(scope, Exit.void)
+        expect(yield* verify()).toEqual([{ id: integrationID, count: 1, first: `credential:${externalID}` }])
+      }),
+    )
+  })
+
+  availabilityIt.effect("observes a concurrent credential write without a torn read", () =>
+    Effect.gen(function* () {
+      const integrations = yield* Integration.Service
+      const credentials = yield* Credential.Service
+      const integrationID = Integration.ID.make("concurrent")
+
+      yield* integrations.transform((editor) => editor.update(integrationID, () => {}))
+      const created = yield* credentials.create({
+        integrationID,
+        value: Credential.Key.make({ type: "key", key: "concurrent" }),
+      })
+
+      const reads = yield* Effect.forEach(Array.from({ length: 8 }), () => integrations.availability(), {
+        concurrency: 8,
+      })
+      for (const view of reads)
+        expect(view).toEqual([{ id: integrationID, count: 1, first: `credential:${created.id}` }])
+    }),
+  )
 })
 
 describe("AuthorizationError", () => {

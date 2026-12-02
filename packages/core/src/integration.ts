@@ -180,6 +180,13 @@ export interface Interface extends State.Transformable<Editor> {
   readonly get: (id: ID) => Effect.Effect<Info | undefined>
   /** Returns all integrations with their methods and current connections. */
   readonly list: () => Effect.Effect<Info[]>
+  /**
+   * Availability-relevant view of each integration: its id, connection count and first connection's
+   * key. Derived from credential identity only, so it never decodes a stored secret.
+   */
+  readonly availability: () => Effect.Effect<
+    readonly { readonly id: ID; readonly count: number; readonly first: string | undefined }[]
+  >
   readonly connection: {
     /** Returns the active connection for one integration. */
     readonly active: (id: ID) => Effect.Effect<IntegrationConnection.Info | undefined>
@@ -722,6 +729,18 @@ const layer = Layer.effect(
       list: Effect.fn("Integration.list")(function* () {
         const saved = Map.groupBy(yield* credentials.all(), (credential) => credential.integrationID)
         return sortedEntries().map((entry) => project(entry, resolveConnections(entry, saved.get(entry.ref.id) ?? [])))
+      }),
+      availability: Effect.fn("Integration.availability")(function* () {
+        const saved = Map.groupBy(yield* credentials.summary(), (credential) => credential.integrationID)
+        return sortedEntries().map((entry) => {
+          const stored = saved.get(entry.ref.id) ?? []
+          const env = entry.methods
+            .filter((method) => method.type === "env")
+            .flatMap((method) => method.names.filter((name) => process.env[name]))
+          // Mirrors resolveConnections: stored credentials are listed newest-selection-first, then env.
+          const first = stored.length ? `credential:${stored.at(-1)!.id}` : env[0] ? `env:${env[0]}` : undefined
+          return { id: entry.ref.id, count: stored.length + env.length, first }
+        })
       }),
       connection: {
         active: Effect.fn("Integration.connection.active")(function* (id) {

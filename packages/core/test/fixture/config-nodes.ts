@@ -10,6 +10,7 @@ export const emptyCredentialNode = makeGlobalNode({
     Credential.Service.of({
       refresh: () => Effect.die("unused Credential.refresh"),
       all: () => Effect.succeed([]),
+      summary: () => Effect.succeed([]),
       list: () => Effect.succeed([]),
       get: () => Effect.undefined,
       create: () => Effect.die("unused Credential.create"),

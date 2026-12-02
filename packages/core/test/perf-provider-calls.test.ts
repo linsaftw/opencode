@@ -21,17 +21,23 @@ const it = testEffect(
   ]),
 )
 
-// Regression guard for the per-call cost of Provider reads: each read queries the
-// integration list exactly once, so a caller that stacks reads multiplies that query.
+// Regression guard for the per-call cost of Provider reads: each read queries the integration
+// availability view exactly once, and never resolves a full integration list or credential secret.
 describe("Provider reads per call", () => {
-  it.effect("each snapshot-backed read lists integrations once", () =>
+  it.effect("each snapshot-backed read lists integration availability once", () =>
     Effect.gen(function* () {
       const integrations = yield* Integration.Service
       const providers = yield* Provider.Service
 
+      let availabilityReads = 0
       let listReads = 0
+      const availability = integrations.availability
       const list = integrations.list
       Object.assign(integrations, {
+        availability: () => {
+          availabilityReads++
+          return availability()
+        },
         list: () => {
           listReads++
           return list()
@@ -40,14 +46,15 @@ describe("Provider reads per call", () => {
 
       const count = (read: Effect.Effect<unknown>) =>
         Effect.gen(function* () {
+          availabilityReads = 0
           listReads = 0
           yield* read
-          return listReads
+          return { availabilityReads, listReads }
         })
 
-      expect(yield* count(providers.available())).toBe(1)
-      expect(yield* count(providers.snapshot())).toBe(1)
-      expect(yield* count(providers.all())).toBe(0)
+      expect(yield* count(providers.available())).toEqual({ availabilityReads: 1, listReads: 0 })
+      expect(yield* count(providers.snapshot())).toEqual({ availabilityReads: 1, listReads: 0 })
+      expect(yield* count(providers.all())).toEqual({ availabilityReads: 0, listReads: 0 })
     }),
   )
 })

@@ -189,6 +189,7 @@ const memoryCredentials = (initial: Credential.Info[] = []) => {
   return Credential.Service.of({
     refresh: unused,
     all: unused,
+    summary: () => Effect.sync(() => Array.from(rows.values(), ({ id, integrationID }) => ({ id, integrationID }))),
     create: unused,
     activate: unused,
     list: (integration) =>

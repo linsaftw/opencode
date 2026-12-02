@@ -1099,6 +1099,7 @@ describe("Config", () => {
             Credential.Service.of({
               refresh: () => Effect.die("unused Credential.refresh"),
               all: () => Effect.die("unused Credential.all"),
+              summary: () => Effect.die("unused Credential.summary"),
               list: () =>
                 Effect.succeed([
                   new Credential.Info({
@@ -1342,6 +1343,7 @@ describe("Config", () => {
             Credential.Service.of({
               refresh: () => Effect.die("unused Credential.refresh"),
               all: () => Effect.die("unused Credential.all"),
+              summary: () => Effect.die("unused Credential.summary"),
               list: () =>
                 Effect.succeed([
                   new Credential.Info({

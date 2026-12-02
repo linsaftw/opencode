@@ -43,6 +43,11 @@ export class Info extends Schema.Class<Info>("Credential.Info")({
 export interface Interface {
   /** Returns every stored credential. */
   readonly all: () => Effect.Effect<Info[]>
+  /**
+   * Identity of every stored credential in selection order, without decoding its value.
+   * Availability only needs which credential is selected, not its secret.
+   */
+  readonly summary: () => Effect.Effect<{ readonly id: ID; readonly integrationID: Integration.ID }[]>
   /** Returns stored credentials belonging to one integration. */
   readonly list: (integrationID: Integration.ID) => Effect.Effect<Info[]>
   /** Returns one stored credential by ID. */
@@ -183,6 +188,18 @@ const layer = Layer.effect(
         ),
       ),
       all: () => rows(),
+      summary: () =>
+        db
+          .select({ id: CredentialTable.id, integration_id: CredentialTable.integration_id })
+          .from(CredentialTable)
+          .orderBy(asc(CredentialTable.active), asc(CredentialTable.time_created), asc(CredentialTable.id))
+          .all()
+          .pipe(
+            Effect.orDie,
+            Effect.map((rows) =>
+              rows.flatMap((row) => (row.integration_id ? [{ id: row.id, integrationID: row.integration_id }] : [])),
+            ),
+          ),
       list: Effect.fn("Credential.list")((integrationID) => rows(eq(CredentialTable.integration_id, integrationID))),
       get: Effect.fn("Credential.get")(function* (id) {
         const row = yield* db.select().from(CredentialTable).where(eq(CredentialTable.id, id)).get().pipe(Effect.orDie)
