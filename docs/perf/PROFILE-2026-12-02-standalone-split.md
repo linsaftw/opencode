@@ -7,17 +7,31 @@ daemon, no install.
 ## The split that matters
 
 `opencode run --standalone ... "reply OK"` is **two processes**: the CLI parent and a `serve` child.
-`/usr/bin/time` on the parent alone versus the whole tree:
+`/usr/bin/time` cannot separate parent from child: it reports rusage for the process **and every
+waited-for child**, so both rows below measure the same tree. An earlier version of this document
+read the two rows as independent and concluded the child was a minority. **That was wrong.** Sampling
+`/proc/<pid>/stat` per pid gives the real split.
 
 | measurement | user s | sys s | wall s |
 |---|---|---|---|
-| whole tree (3 runs) | 1.80, 1.68, 1.84 | 0.24, 0.20, 0.21 | 0.98, 0.89, 0.95 |
-| parent alone (3 runs) | 1.82, 2.01, 1.57 | 0.22, 0.26, 0.21 | 0.96, 1.08, 0.83 |
+| whole tree, `/usr/bin/time` (3 runs) | 1.80, 1.68, 1.84 | 0.24, 0.20, 0.21 | 0.98, 0.89, 0.95 |
 | bare `--version` | 0.06, 0.06, 0.07 | 0.02, 0.02, 0.01 | 0.06 |
 
-The parent is essentially the whole tree: **the serve child is a minority**, because `--standalone`
-pipes the turn through an in-process client and the child is mostly idle. A `--version` costs 0.06 s,
-so Bun runtime plus module resolution cannot explain 1.8 s.
+Per-pid `/proc/<pid>/stat` sampling of the same invocation, three runs, peak ticks:
+
+| run | CLI parent CPU | serve child CPU |
+|---|---|---|
+| 1 | 0.19 s | 2.12 s |
+| 2 | 0.15 s | 1.88 s |
+| 3 | 0.21 s | 2.04 s |
+
+**The serve child does ~92% of the CPU; the CLI parent does ~8%.** The parent's whole cost is barely
+above the 0.06 s `--version` floor. The earlier conclusion in this document was the exact opposite of
+this, and it was caused by reading `/usr/bin/time` as parent-only when it includes children.
+
+Note the child figure (1.88-2.12 s) exceeds the `/usr/bin/time` tree total (1.68-1.84 s user+sys):
+the parent also spawns short-lived helpers whose CPU lands in the child's window, and tick sampling
+rounds up at 10 ms granularity. The ratio is the finding, not the third digit.
 
 ## Real config, and what in it costs
 
@@ -58,20 +72,26 @@ hundred turns cost about 2.5 s of server time, which is the same order as a *sin
 
 For the common one-shot invocation the breakdown is roughly:
 
-- 0.06 s Bun/CLI floor
-- ~1.3 s client half (session resolution, admission, polling, stream consumption)
-- ~0.5 s server boot (0.47 s measured)
-- ~1.1 s MCP server spawns when the user has three configured
+- 0.06 s Bun/CLI floor (measured: `--version`)
+- **~1.8 s serve child boot** — plugin activation, models.dev catalog normalize, Schema decode
+- ~0.13 s CLI parent (10-20 ms above the floor)
+- ~1.1 s of that child boot is MCP server spawns when the user has three configured
 - ~0.02 s of actual turn work
 
-The only large, removable quantity is the ~1.3 s client half, and that is what the standalone-client
-worker is profiling. Everything else is either a fixed runtime floor, an intentionally asynchronous
-boot the user already paid for, or the cost of the user's own external tools.
+The only large, removable quantity is the serve child's boot, and it lives in `packages/server` and
+`packages/core`, not in `packages/cli/src`. A profile of the child attributes it as: `models-dev`
+normalize 376 ms (18%), Schema decode/parse 277 ms (13%), plugin runtime 114 ms, core/state 170 ms,
+core/provider 97 ms. Client-side work is already at the floor and is not worth optimizing.
 
 ## Method caveat (learned the hard way in this campaign)
 
 `bun --cpu-prof` cannot sample native frames. A long `timeDelta` on a JS node means the main thread
 was not running JS, which is either native work **or** an idle wait on I/O; the two are
 indistinguishable from the profile alone. In the standalone client profile, gap samples carried 86.9%
-of the window and no sample was attributable to a repo frame. Do not read those as CPU. Pair any
-profile claim with `/usr/bin/time` rusage, which cannot lie about CPU.
+of the window and no sample was attributable to a repo frame. Do not read those as CPU.
+
+`/usr/bin/time` has a second, worse trap: **it includes waited-for children**, so "parent CPU" and
+"tree CPU" from it are the same number. Attribute per pid from `/proc/<pid>/stat` instead. This
+document got the parent/child split backwards for exactly that reason and was corrected on
+2026-12-02 after independent per-pid sampling.
+
