@@ -925,6 +925,13 @@ export const layer = (options?: Options) =>
         yield* kv.remove(metaKey)
       })
 
+      // Only the digest is needed to look the normalized memo up, and the meta row carries it on its own. Reading
+      // it first keeps a memo hit from decoding the multi-MB body just to reach the same answer.
+      const loadDigest = Effect.fnUntraced(function* () {
+        if (!useKV) return
+        return Option.getOrUndefined(Schema.decodeUnknownOption(CacheMeta)(yield* kv.get(metaKey)))?.digest
+      })
+
       const fetchApi = Effect.fn("ModelsDev.fetchApi")(function* (etag?: string) {
         const request = (path: string) =>
           HttpClientRequest.get(`${source}${path}`).pipe(
@@ -975,17 +982,13 @@ export const layer = (options?: Options) =>
         memory.meta = ok ? undefined : entry
       })
 
-      // Decoding the multi-MB catalog costs most of a cold boot, and each process boot repeats it. The normalized
-      // result is kept in one file per key, so alternating binaries or sources (each with its own key) keep their own
-      // entries instead of evicting each other. The key covers the catalog digest, today's date (service-tier
-      // multipliers depend on it), and the binary and source identity. A write keeps the newest 4 files per flag. A
-      // missing, unreadable or mismatched file rebuilds it.
+      // The memo is keyed by the catalog digest, so a hit needs the digest and nothing else. Reading it from the
+      // meta row first keeps a warm boot from decoding the multi-MB cached body only to reach the same file.
       const normalizeMemo = Effect.fnUntraced(function* (
-        digest: string | undefined,
-        catalog: Record<string, unknown>,
+        digest: string,
         speeds: boolean,
+        catalog?: () => Effect.Effect<Record<string, unknown>>,
       ) {
-        if (digest === undefined) return yield* normalize(catalog, speeds)
         const binary = Bun.file(process.execPath)
         const source = Bun.file(new URL(import.meta.url))
         const key = Hash.sha256(
@@ -1006,7 +1009,8 @@ export const layer = (options?: Options) =>
         const text = yield* fs.readFileStringSafe(file).pipe(Effect.orElseSucceed(() => undefined))
         const stored = text === undefined ? undefined : Option.getOrUndefined(decodeStoredNormalized(text))
         if (stored?.key === key) return stored.snapshots as readonly Snapshot[]
-        const snapshots = yield* normalize(catalog, speeds)
+        if (catalog === undefined) return undefined
+        const snapshots = yield* normalize(yield* catalog(), speeds)
         const memoName = new RegExp(`^${prefix}-[0-9a-f]{16}\\.json$`)
         yield* fs.writeWithDirs(file, JSON.stringify({ key, snapshots })).pipe(
           Effect.andThen(
@@ -1047,8 +1051,16 @@ export const layer = (options?: Options) =>
           if (pending.remaining.size === 0) memory.pending = undefined
           return yield* normalize(pending.catalog, speeds)
         }
+        const memo = yield* loadDigest().pipe(
+          Effect.flatMap((digest) => (digest === undefined ? Effect.undefined : normalizeMemo(digest, speeds))),
+        )
+        if (memo) return memo
         const cached = yield* loadFromCache()
-        if (cached) return yield* normalizeMemo(cached.digest, cached.catalog, speeds)
+        const snapshots = cached?.digest
+          ? yield* normalizeMemo(cached.digest, speeds, () => Effect.succeed(cached.catalog))
+          : undefined
+        if (snapshots) return snapshots
+        if (cached) return yield* normalize(cached.catalog, speeds)
         const bundled = options?.snapshot === false ? undefined : yield* bundledSnapshot(speeds)
         if (bundled) return bundled
         if (!fetch) return []
