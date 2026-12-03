@@ -57,7 +57,10 @@ export const MessageHandler = HttpApiBuilder.group(Api, "server.message", (handl
           summary: ctx.query.summary,
           maxBytes: ctx.query.maxBytes,
         }
-        const page = <Message extends { readonly id: SessionMessage.ID }>(messages: ReadonlyArray<Message>) => {
+        const page = <Message extends { readonly id: SessionMessage.ID }>(
+          messages: ReadonlyArray<Message>,
+          window: { readonly hasBefore: boolean; readonly hasAfter: boolean },
+        ) => {
           const first = messages[0]
           const last = messages.at(-1)
           return {
@@ -66,6 +69,7 @@ export const MessageHandler = HttpApiBuilder.group(Api, "server.message", (handl
               previous: first ? cursor.encode(first, order, "previous") : undefined,
               next: last ? cursor.encode(last, order, "next") : undefined,
             },
+            window: { hasBefore: window.hasBefore, hasAfter: window.hasAfter },
           }
         }
         const catchErrors = <A>(effect: Effect.Effect<A, Session.NotFoundError | Session.MessageDecodeError | Session.MessageNotFoundError>) =>
@@ -75,11 +79,13 @@ export const MessageHandler = HttpApiBuilder.group(Api, "server.message", (handl
             Effect.catchTag("Session.MessageNotFoundError", (error) => missingMessage(error)),
           )
         if (wantsMediaRefs(ctx.request)) {
-          const messages = yield* catchErrors(session.messagesWithRefs(input))
-          return yield* HttpServerResponse.schemaJson(SessionMediaMessagesResponse)(page(messages)).pipe(Effect.orDie)
+          const result = yield* catchErrors(session.messagesPageWithRefs(input))
+          return yield* HttpServerResponse.schemaJson(SessionMediaMessagesResponse)(page(result.messages, result)).pipe(
+            Effect.orDie,
+          )
         }
-        const messages = yield* catchErrors(session.messages(input))
-        return page(messages)
+        const result = yield* catchErrors(session.messagesPage(input))
+        return page(result.messages, result)
       }),
     )
   }),

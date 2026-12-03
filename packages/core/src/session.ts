@@ -152,6 +152,13 @@ export interface Interface {
   readonly messages: (
     input: SessionStore.MessagesInput,
   ) => Effect.Effect<SessionMessage.Info[], NotFoundError | MessageDecodeError | MessageNotFoundError>
+  /** {@link Interface.messages} with window edges for clients that page without a full transcript. */
+  readonly messagesPage: (
+    input: SessionStore.MessagesInput,
+  ) => Effect.Effect<
+    SessionStore.MessagesPage<SessionMessage.Info>,
+    NotFoundError | MessageDecodeError | MessageNotFoundError
+  >
   readonly message: (input: {
     sessionID: SessionSchema.ID
     messageID: SessionMessage.ID
@@ -160,6 +167,13 @@ export interface Interface {
   readonly messagesWithRefs: (
     input: SessionStore.MessagesInput,
   ) => Effect.Effect<SessionMessage.MediaInfo[], NotFoundError | MessageDecodeError | MessageNotFoundError>
+  /** Experimental: {@link Interface.messagesPage} with files stored in `blob` left as `media:` refs. */
+  readonly messagesPageWithRefs: (
+    input: SessionStore.MessagesInput,
+  ) => Effect.Effect<
+    SessionStore.MessagesPage<SessionMessage.MediaInfo>,
+    NotFoundError | MessageDecodeError | MessageNotFoundError
+  >
   /** Experimental: {@link Interface.message} with files stored in `blob` left as `media:` refs when the session's location enables `experimental.media_blob`. */
   readonly messageWithRefs: (input: {
     sessionID: SessionSchema.ID
@@ -462,11 +476,20 @@ const layer = Layer.effect(
         yield* result.get(input.sessionID)
         return yield* store.messages(input)
       }),
+      messagesPage: Effect.fn("Session.messagesPage")(function* (input) {
+        yield* result.get(input.sessionID)
+        return yield* store.messagesPage(input)
+      }),
       message: (input) => sessions.forSession(input.sessionID).message(input.messageID),
       messagesWithRefs: Effect.fn("Session.messagesWithRefs")(function* (input) {
         const session = yield* result.get(input.sessionID)
         if (!(yield* mediaBlob(session))) return yield* store.messages(input)
         return yield* store.messagesWithRefs(input)
+      }),
+      messagesPageWithRefs: Effect.fn("Session.messagesPageWithRefs")(function* (input) {
+        const session = yield* result.get(input.sessionID)
+        if (!(yield* mediaBlob(session))) return yield* store.messagesPage(input)
+        return yield* store.messagesPageWithRefs(input)
       }),
       messageWithRefs: Effect.fn("Session.messageWithRefs")(function* (input) {
         const session = yield* result.get(input.sessionID).pipe(Effect.option)

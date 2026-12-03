@@ -121,10 +121,21 @@ const MessagesCursor = Schema.Struct({
   next: Schema.String.pipe(Schema.optional),
 })
 
+/**
+ * Experimental: whether more messages exist beyond either edge of a page, under the request's `type` filter.
+ * Both fields are optional so a server that omits the struct still decodes; the cursor remains the only
+ * way to fetch the neighbouring rows.
+ */
+export const MessagesWindow = Schema.Struct({
+  hasBefore: Schema.Boolean.pipe(Schema.optional),
+  hasAfter: Schema.Boolean.pipe(Schema.optional),
+}).annotate({ identifier: "Session.MessagesWindow" })
+
 /** Experimental: the `session.messages` response for clients that opt into `experimental-media-uri`. */
 export const SessionMediaMessagesResponse = Schema.Struct({
   data: Schema.Array(PublicMediaSessionMessage),
   cursor: MessagesCursor,
+  window: MessagesWindow.pipe(Schema.optional),
 })
 
 /** Experimental: the `session.message` response for clients that opt into `experimental-media-uri`. */
@@ -138,6 +149,7 @@ export const MessageGroup = HttpApiGroup.make("server.message")
       success: Schema.Struct({
         data: Schema.Array(PublicSessionMessage),
         cursor: MessagesCursor,
+        window: MessagesWindow.pipe(Schema.optional),
       }).annotate({ identifier: "SessionMessagesResponse" }),
       error: [InvalidCursorError, MessageNotFoundError, SessionNotFoundError, UnknownError],
     }).annotateMerge(

@@ -178,6 +178,8 @@ export type SessionMessageToolStateRunning1 = {
   metadata: { [x: string]: JsonValue }
 }
 
+export type SessionMessagesWindow = { hasBefore?: boolean | null; hasAfter?: boolean | null }
+
 export type ModelType =
   | "chat"
   | "decision"
@@ -3104,6 +3106,7 @@ export type SessionTransferData = { info: SessionInfo; messages: Array<SessionMe
 export type SessionMessagesResponse = {
   data: Array<SessionMessageInfo>
   cursor: { previous?: string | null; next?: string | null }
+  window?: SessionMessagesWindow | null
 }
 
 export type IntegrationInfo = {

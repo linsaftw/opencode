@@ -78,12 +78,23 @@ export type MessagesInput = {
   maxBytes?: number
 }
 
+/** One page of a session's transcript plus whether adjacent messages exist under the page's `type` filter. */
+export type MessagesPage<Message> = {
+  readonly messages: Message[]
+  readonly hasBefore: boolean
+  readonly hasAfter: boolean
+}
+
 export interface Interface {
   readonly get: (sessionID: Session.ID) => Effect.Effect<Session.Info | undefined>
   readonly list: (input?: ListInput) => Effect.Effect<Session.Info[]>
   readonly messages: (
     input: MessagesInput,
   ) => Effect.Effect<SessionMessage.Info[], MessageDecodeError | MessageNotFoundError>
+  /** {@link Interface.messages} with window edges for clients that page without a full transcript. */
+  readonly messagesPage: (
+    input: MessagesInput,
+  ) => Effect.Effect<MessagesPage<SessionMessage.Info>, MessageDecodeError | MessageNotFoundError>
   readonly context: (sessionID: Session.ID) => Effect.Effect<SessionMessage.Info[], MessageDecodeError>
   /**
    * The newest completed, error-free assistant message above the sequence
@@ -101,6 +112,10 @@ export interface Interface {
   readonly messagesWithRefs: (
     input: MessagesInput,
   ) => Effect.Effect<SessionMessage.MediaInfo[], MessageDecodeError | MessageNotFoundError>
+  /** {@link Interface.messagesPage} for clients that fetch media themselves. */
+  readonly messagesPageWithRefs: (
+    input: MessagesInput,
+  ) => Effect.Effect<MessagesPage<SessionMessage.MediaInfo>, MessageDecodeError | MessageNotFoundError>
   /** {@link Interface.message} for clients that fetch media themselves. */
   readonly messageWithRefs: (
     messageID: SessionMessage.ID,
@@ -155,12 +170,29 @@ const layer = Layer.effect(
     const flushDurable = (sessionID: Session.ID) =>
       bus.buffer.pendingDurable(sessionID) ? bus.buffer.barrier(sessionID) : Effect.void
 
+    const typeFilter = (type: SessionMessage.Type | undefined) =>
+      type === undefined ? undefined : eq(SessionMessageTable.type, type)
+
+    /** Covering-index probe for another row below or above `seq` under the page's `type` filter. */
+    const edgeExists = (input: MessagesInput, seq: number, side: "before" | "after") => {
+      const probe = sql`SELECT EXISTS(SELECT 1 FROM session_message WHERE session_id = ${input.sessionID} AND seq ${
+        side === "before" ? sql`<` : sql`>`
+      } ${seq}${input.type === undefined ? sql`` : sql` AND type = ${input.type}`}) AS present`
+      return read.get<{ present: number }>(probe).pipe(
+        Effect.orDie,
+        Effect.map((row) => Boolean(row?.present)),
+      )
+    }
+
     /**
-     * One page of a session's message rows.
-     * - Cursor paging keeps the requested `order` within the page.
+     * One page of a session's message rows plus whether neighbours exist under the same
+     * `type` filter.
+     * - Cursor paging keeps the requested `order` within the page and probes the edges
+     *   with covering-index `EXISTS` lookups.
      * - `around` returns `before + 1 + after` rows in chronological order from
      *   a keyset window anchored at the target row's seq; it never scans earlier
-     *   history and effectfully fails if the anchor no longer exists.
+     *   history and effectfully fails if the anchor no longer exists. Both edges come
+     *   from the extra rows the two bounded scans already read.
      */
     const messageRows = Effect.fnUntraced(function* (input: MessagesInput) {
       if (input.around) {
@@ -173,24 +205,48 @@ const layer = Layer.effect(
         if (!anchor) return yield* new MessageNotFoundError({ sessionID: input.sessionID, messageID: input.around.id })
         const before = input.around.before ?? 20
         const after = input.around.after ?? 20
-        // Two bounded keyset scans meet at the anchor; neither walks from seq 0.
+        // Two bounded keyset scans meet at the anchor; neither walks from seq 0. Each reads
+        // one row beyond what it returns so the window edge is known without another query.
         const head = yield* read
           .select()
           .from(SessionMessageTable)
-          .where(and(eq(SessionMessageTable.session_id, input.sessionID), lte(SessionMessageTable.seq, anchor.seq)))
+          .where(
+            and(
+              eq(SessionMessageTable.session_id, input.sessionID),
+              lte(SessionMessageTable.seq, anchor.seq),
+              typeFilter(input.type),
+            ),
+          )
           .orderBy(desc(SessionMessageTable.seq))
-          .limit(before + 1)
+          .limit(before + 2)
           .all()
           .pipe(Effect.orDie)
         const tail = yield* read
           .select()
           .from(SessionMessageTable)
-          .where(and(eq(SessionMessageTable.session_id, input.sessionID), gt(SessionMessageTable.seq, anchor.seq)))
+          .where(
+            and(
+              eq(SessionMessageTable.session_id, input.sessionID),
+              gt(SessionMessageTable.seq, anchor.seq),
+              typeFilter(input.type),
+            ),
+          )
           .orderBy(asc(SessionMessageTable.seq))
-          .limit(after)
+          .limit(after + 1)
           .all()
           .pipe(Effect.orDie)
-        return [...head.toReversed(), ...tail]
+        const keptHead = head.slice(0, before + 1)
+        const keptTail = tail.slice(0, after)
+        const all = [...keptHead.toReversed(), ...keptTail]
+        // `limit` caps the page from its trailing end, the same end `maxBytes` trims, so the
+        // before edge is unchanged but the after edge must be probed on the returned rows.
+        const rows = input.limit === undefined ? all : all.slice(0, input.limit)
+        return {
+          rows,
+          hasBefore: head.length > before + 1,
+          hasAfter:
+            rows.length < all.length ? yield* edgeExists(input, rows.at(-1)!.seq, "after") : tail.length > after,
+        }
       }
       const direction = input.cursor?.direction ?? "next"
       const requestedOrder = input.order ?? "desc"
@@ -205,7 +261,7 @@ const layer = Layer.effect(
             .get()
             .pipe(Effect.orDie)
         : undefined
-      if (input.cursor && !anchor) return []
+      if (input.cursor && !anchor) return { rows: [], hasBefore: false, hasAfter: false }
       const boundary = anchor
         ? order === "asc"
           ? gt(SessionMessageTable.seq, anchor.seq)
@@ -214,16 +270,20 @@ const layer = Layer.effect(
       const query = read
         .select()
         .from(SessionMessageTable)
-        .where(
-          and(
-            eq(SessionMessageTable.session_id, input.sessionID),
-            boundary,
-            input.type === undefined ? undefined : eq(SessionMessageTable.type, input.type),
-          ),
-        )
+        .where(and(eq(SessionMessageTable.session_id, input.sessionID), boundary, typeFilter(input.type)))
         .orderBy(order === "asc" ? asc(SessionMessageTable.seq) : desc(SessionMessageTable.seq))
       const rows = yield* (input.limit === undefined ? query.all() : query.limit(input.limit).all()).pipe(Effect.orDie)
-      return direction === "previous" ? rows.toReversed() : rows
+      const page = direction === "previous" ? rows.toReversed() : rows
+      // No rows in this direction, so there is no window to describe: an empty session and a
+      // cursor past either end both report no neighbours.
+      if (page.length === 0) return { rows: page, hasBefore: false, hasAfter: false }
+      // Edges are the page's seq range, independent of `order` and `direction`.
+      const seqs = page.map((row) => row.seq)
+      return {
+        rows: page,
+        hasBefore: yield* edgeExists(input, Math.min(...seqs), "before"),
+        hasAfter: yield* edgeExists(input, Math.max(...seqs), "after"),
+      }
     })
 
     /**
@@ -250,6 +310,47 @@ const layer = Layer.effect(
 
     const messageRow = (messageID: SessionMessage.ID) =>
       read.select().from(SessionMessageTable).where(eq(SessionMessageTable.id, messageID)).get().pipe(Effect.orDie)
+
+    const decodePage = <M extends SessionMessage.Info | SessionMessage.MediaInfo>(
+      input: MessagesInput,
+      rows: ReadonlyArray<typeof SessionMessageTable.$inferSelect>,
+      edges: { hasBefore: boolean; hasAfter: boolean },
+      decode: (rows: ReadonlyArray<typeof SessionMessageTable.$inferSelect>) => Effect.Effect<M[], MessageDecodeError>,
+    ): Effect.Effect<MessagesPage<M>, MessageDecodeError> =>
+      Effect.gen(function* () {
+        // Summary reads skip part rows and blob hydration so a page never loads large
+        // assistant text or media; the envelope is decoded exactly as the full path does.
+        const messages = (
+          input.summary
+            ? yield* Effect.forEach(rows, (row) => SessionHistory.decodeMessageRow(row), { concurrency: 1 })
+            : yield* decode(rows)
+        ) as M[]
+        const capped = capBytes(withBuffered(input.sessionID, messages), input.maxBytes)
+        return {
+          messages: LiveToolMetadata.overlayAll(capped) as M[],
+          hasBefore: edges.hasBefore,
+          // Trimming drops rows from the trailing end, so the last kept row is no longer the window edge.
+          hasAfter: edges.hasAfter || capped.length < messages.length,
+        }
+      })
+
+    const messagePage = (input: MessagesInput) =>
+      Effect.gen(function* () {
+        yield* flushDurable(input.sessionID)
+        const { rows, hasBefore, hasAfter } = yield* messageRows(input)
+        return yield* decodePage(input, rows, { hasBefore, hasAfter }, (rows) =>
+          SessionHistory.decodeMessageRows(read, rows),
+        )
+      })
+
+    const messagePageWithRefs = (input: MessagesInput) =>
+      Effect.gen(function* () {
+        yield* flushDurable(input.sessionID)
+        const { rows, hasBefore, hasAfter } = yield* messageRows(input)
+        return yield* decodePage(input, rows, { hasBefore, hasAfter }, (rows) =>
+          SessionHistory.decodeMessageRowsWithRefs(read, rows),
+        )
+      })
 
     return Service.of({
       get: Effect.fnUntraced(function* (sessionID) {
@@ -305,25 +406,13 @@ const layer = Layer.effect(
         return (direction === "previous" ? rows.toReversed() : rows).map((row) => fromRow(row))
       }),
       messages: Effect.fn("SessionStore.messages")(function* (input) {
-        yield* flushDurable(input.sessionID)
-        const rows = yield* messageRows(input)
-        // Summary reads skip part rows and blob hydration so a page never loads large
-        // assistant text or media; the envelope is decoded exactly as the full path does.
-        const messages = input.summary
-          ? yield* Effect.forEach(rows, (row) => SessionHistory.decodeMessageRow(row), { concurrency: 1 })
-          : yield* SessionHistory.decodeMessageRows(read, rows)
-        const capped = capBytes(withBuffered(input.sessionID, messages), input.maxBytes)
-        return LiveToolMetadata.overlayAll(capped)
+        return (yield* messagePage(input)).messages
       }),
+      messagesPage: Effect.fn("SessionStore.messagesPage")((input) => messagePage(input)),
       messagesWithRefs: Effect.fn("SessionStore.messagesWithRefs")(function* (input) {
-        yield* flushDurable(input.sessionID)
-        const rows = yield* messageRows(input)
-        const messages = input.summary
-          ? yield* Effect.forEach(rows, (row) => SessionHistory.decodeMessageRow(row), { concurrency: 1 })
-          : yield* SessionHistory.decodeMessageRowsWithRefs(read, rows)
-        const capped = capBytes(withBuffered(input.sessionID, messages), input.maxBytes)
-        return LiveToolMetadata.overlayAll(capped)
+        return (yield* messagePageWithRefs(input)).messages
       }),
+      messagesPageWithRefs: Effect.fn("SessionStore.messagesPageWithRefs")((input) => messagePageWithRefs(input)),
       context: Effect.fn("SessionStore.context")((sessionID) =>
         SessionHistory.load(read, sessionID, "latest").pipe(
           Effect.map((messages) => [...withBuffered(sessionID, messages)]),

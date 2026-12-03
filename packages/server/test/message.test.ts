@@ -73,7 +73,8 @@ it.live("filters message types before paginating in either direction through the
         const previous = await fixture.api.message.list({ ...input, cursor: second.cursor.previous })
         expect(previous.data).toEqual(first.data)
         const end = await fixture.api.message.list({ ...input, cursor: second.cursor.next })
-        expect(end).toEqual({ data: [], cursor: { previous: null, next: null } })
+        expect(end.data).toEqual([])
+        expect(end.cursor).toEqual({ previous: null, next: null })
       }
       expect((await fixture.api.message.list({ sessionID: fixture.sessionID, type: "compaction" })).data).toEqual([
         messages[4],
@@ -115,9 +116,29 @@ it.live("around jumps to a bounded window and returns 404 for a vanished anchor"
         after: 1,
       })
       expect(window.data.map((message) => message.id)).toEqual(["msg_compaction", "msg_x", "msg_system"])
+      expect(window.window).toEqual({ hasBefore: true, hasAfter: true })
       // The window's edges still yield usable cursors for continued navigation.
       expect(window.cursor.previous).toBeTruthy()
       expect(window.cursor.next).toBeTruthy()
+
+      // `type` applies to the around window and to its edges, so the flags describe the same filter.
+      const filtered = await fixture.api.message.list({
+        sessionID: fixture.sessionID,
+        type: "user",
+        around: "msg_x",
+        before: 1,
+        after: 1,
+      })
+      expect(filtered.data.map((message) => message.id)).toEqual(["msg_b", "msg_x", "msg_a"])
+      expect(filtered.window).toEqual({ hasBefore: true, hasAfter: false })
+
+      // The newest page has nothing after it; the oldest page has nothing before it.
+      const newest = await fixture.api.message.list({ sessionID: fixture.sessionID, limit: 2 })
+      expect(newest.data.map((message) => message.id)).toEqual(["msg_idle", "msg_a"])
+      expect(newest.window).toEqual({ hasBefore: true, hasAfter: false })
+      const oldest = await fixture.api.message.list({ sessionID: fixture.sessionID, order: "asc", limit: 2 })
+      expect(oldest.data.map((message) => message.id)).toEqual(["msg_z", "msg_assistant"])
+      expect(oldest.window).toEqual({ hasBefore: false, hasAfter: true })
 
       const missing = await fixture.handler(
         new Request(`http://opencode.local/api/session/${fixture.sessionID}/message?around=msg_missing`),
