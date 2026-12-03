@@ -20,9 +20,9 @@ function transcript(parts: number): { rows: SessionRow[]; refs: PartRef[] } {
 function counted(rows: SessionRow[]) {
   let reads = 0
   const proxy = new Proxy(rows, {
-    get(target, property, receiver) {
+    get(target, property) {
       if (typeof property === "string" && /^\d+$/.test(property)) reads++
-      return Reflect.get(target, property, receiver)
+      return target[property as keyof typeof target]
     },
   })
   return { proxy, reads: () => reads }

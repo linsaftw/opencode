@@ -338,3 +338,14 @@ Note: early probes before the proxy guard (try3, the first 3 bench trials, one s
 - Before (HEAD 9f4c3a97e7): cpuMs 309.7, 347.5, 325.1, 313.3, 363.6, 349.5 (median ~336); wallMs 87.9-113.1.
 - After: cpuMs 278.9, 269, 239.5, 238.1, 192, 195 (median ~239); wallMs 60.6-90.0. Every "after" run is below every "before" run.
 - Parity: typecheck clean; session-store, history-revision, projector, native, compaction suites 126 pass.
+
+## 2026-12-02 warm models.dev boot: memo lookup from the meta row
+
+- `packages/core/src/models-dev.ts` `populate`: the normalized memo is keyed by the catalog digest, which the small meta row already carries. A memo hit no longer decodes the multi-MB cached body first. A missing memo or meta row falls through to the old path unchanged.
+- Bench: `test/perf/scoped/models-dev-cached-boot.test.ts` (`ModelsDev.get`, KV body plus warm memo), 4 runs per side, fresh process each. Before (HEAD): median cpu 87.0, 90.8, 101.4, 111.1 ms; wall 65.6-69.2 ms. After: cpu 46.2, 50.3, 48.2, 46.8 ms; wall 35.6-38.6 ms (~2x).
+- Parity: typecheck clean. `test/plugin/models-dev-conditional.test.ts` and `provider-gitlab-oauth.test.ts` fail identically on HEAD (pre-existing, not touched here).
+
+## 2026-12-02 message window metadata, tier 1 (docs/perf/C-window-metadata.md)
+
+- Optional `window: { hasBefore, hasAfter }` on both message list responses; cursors and query params unchanged. Core `messagesPage` computes the edges with the page's `type` filter and after `maxBytes` trimming; the around branch now honours `type` and `limit`. Client regenerated, not hand-edited.
+- Tier 2 (`seq`, list-only) and gap-aware transcript projection remain open; consumers in tui/app are not switched yet.
