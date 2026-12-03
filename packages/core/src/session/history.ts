@@ -260,6 +260,15 @@ export const decodeMessageRowsWithRefs = Effect.fnUntraced(function* (
 
 type DecodedEntry = { readonly seq: number; readonly message: SessionMessage.Info }
 type DecodedRow = { readonly key: string; readonly entry: DecodedEntry }
+/** One `session_message` row as schema order `[id, session_id, type, seq, data, compaction]`, read without drizzle's object mapping. */
+type HistoryRow = readonly [
+  SessionMessage.ID,
+  SessionSchema.ID,
+  SessionMessage.Type,
+  number,
+  string,
+  number | null,
+]
 
 /**
  * Decoded rows per Database and Session, keyed by message ID and validated by the row's serialized type and data.
@@ -397,7 +406,9 @@ const messageEntries = Effect.fnUntraced(function* (
   // (null when there is none). A compaction row is itself in the result, so `rows[0]` is non-empty iff one exists.
   const latest = latestCompactionQuery(db, sessionID, boundary, before)
   // `data` is read as stored text so a cache hit compares bytes instead of re-parsing and re-serializing the row.
-  const rows = yield* db
+  // Raw tuples skip drizzle's per-row object mapping: on a full read of a long session every row is compared by
+  // key, and only the misses (usually the newest few) need an object to hydrate and decode.
+  const rows = (yield* db
     .select({
       id: SessionMessageTable.id,
       session_id: SessionMessageTable.session_id,
@@ -414,24 +425,16 @@ const messageEntries = Effect.fnUntraced(function* (
       ),
     )
     .orderBy(asc(SessionMessageTable.seq))
-    .all()
-    .pipe(Effect.orDie)
-  const compaction = rows[0]?.compaction ?? undefined
+    .values()
+    .pipe(Effect.orDie)) as unknown as ReadonlyArray<HistoryRow>
+  const compaction = rows[0]?.[5] ?? undefined
   // Parts are read as stored text too; assistant rows are the only ones with them (see `withParts`).
   const partsByMessage = yield* partDataByMessage(
     db,
-    rows.flatMap((row) => (row.type === "assistant" ? [row.id] : [])),
+    rows.flatMap((row) => (row[2] === "assistant" ? [row[0]] : [])),
   )
   const previous = decodedRows.get(db)?.get(sessionID)
   const next = new Map<string, DecodedRow>()
-  // A row's stored text plus its part text is the whole content its decode depends on: blob bytes are immutable and
-  // keyed by hash, so a matching key means an identical cached decode, and only misses are parsed and hydrated.
-  const cacheKey = (row: (typeof rows)[number]) => {
-    const parts = partsByMessage.get(row.id)
-    return parts && parts.length > 0
-      ? `${row.type}\u0000${row.seq}\u0000${row.data}\u0000${parts.join("\u0000")}`
-      : `${row.type}\u0000${row.seq}\u0000${row.data}`
-  }
   const decoded: Array<DecodedEntry | undefined> = new Array(rows.length)
   const misses: Array<{
     readonly index: number
@@ -440,24 +443,42 @@ const messageEntries = Effect.fnUntraced(function* (
   }> = []
   // Retained size is the stored text this read materialized; the decoded entries keep roughly that much alive.
   let retainedBytes = 0
+  let hits = 0
   for (const [index, row] of rows.entries()) {
-    const parts = partsByMessage.get(row.id)
-    retainedBytes += row.data.length + (parts ? parts.reduce((total, part) => total + part.length, 0) : 0) + 64
-    const key = cacheKey(row)
-    const hit = previous?.get(row.id)
+    const id = row[0]
+    const type = row[2]
+    const seq = row[3]
+    const stored = row[4]
+    const parts = partsByMessage.get(id)
+    retainedBytes += stored.length + (parts ? parts.reduce((total, part) => total + part.length, 0) : 0) + 64
+    // A row's stored text plus its part text is the whole content its decode depends on: blob bytes are immutable and
+    // keyed by hash, so a matching key means an identical cached decode, and only misses are parsed and hydrated.
+    const key =
+      parts && parts.length > 0
+        ? `${type}\u0000${seq}\u0000${stored}\u0000${parts.join("\u0000")}`
+        : `${type}\u0000${seq}\u0000${stored}`
+    const hit = previous?.get(id)
     if (hit?.key === key) {
-      next.set(row.id, hit)
+      next.set(id, hit)
       decoded[index] = hit.entry
+      hits++
       continue
     }
-    const data = JSON.parse(row.data) as Record<string, unknown>
-    if (row.type === "assistant" && parts && parts.length > 0) {
+    const data = JSON.parse(stored) as Record<string, unknown>
+    if (type === "assistant" && parts && parts.length > 0) {
       const inline = "content" in data ? data.content : undefined
       const parsedParts = parts.map((part) => JSON.parse(part))
       data.content = Array.isArray(inline) ? [...parsedParts, ...inline] : parsedParts
     }
-    misses.push({ index, key, row: { ...row, data } as unknown as typeof SessionMessageTable.$inferSelect })
+    misses.push({
+      index,
+      key,
+      row: { id, session_id: row[1], type, seq, data } as unknown as typeof SessionMessageTable.$inferSelect,
+    })
   }
+  // Every row hit and the previous map holds exactly those rows, so it is rebuilt identically: keep it (touching its
+  // LRU position) instead of allocating and repopulating an equivalent copy on each read.
+  const sameRows = previous !== undefined && hits === rows.length && previous.size === rows.length
   if (misses.length > 0) {
     const hydrated = yield* SessionBlob.hydrate(
       db,
@@ -470,7 +491,7 @@ const messageEntries = Effect.fnUntraced(function* (
       decoded[index] = entry
     }
   }
-  rememberDecodedRows(db, sessionID, next)
+  rememberDecodedRows(db, sessionID, sameRows ? previous : next)
   // Every row is either a hit or a decoded miss, so the array is dense.
   const complete = decoded as ReadonlyArray<DecodedEntry>
   // A window that cannot replay leaves nothing to start from, so read from the compaction before it.
