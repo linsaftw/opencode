@@ -1,2 +1,2 @@
-2026-11-28T12:29:09Z
-install-canonical of the f9eb3e5aaf build (adds OPENCODE_DISABLE_MCP opt-out on top of 701fa54570, a943a70edf, 85ebc5dc7c); PROBE-OK at 12:10Z. Live service pid 1108514 not restarted by me.
+2026-12-03T00:57:26Z
+install of c7a686223a (v2.4.3, channel latest): cold history parts parse, write-buffer barrier retry, models.dev memo lookup, message window edges. Probed on a private port with isolated HOME before install; service restarted, new pid 2979156 on 49374, exe matches the installed file.
