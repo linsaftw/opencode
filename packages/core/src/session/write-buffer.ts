@@ -1,7 +1,7 @@
 export * as SessionWriteBuffer from "./write-buffer.js"
 
 import { createHash } from "node:crypto"
-import { Clock, Effect, Option, Queue, Scope, Semaphore } from "effect"
+import { Clock, Effect, Exit, Option, Queue, Scope, Semaphore } from "effect"
 import { Event } from "@opencode/schema/event"
 import type { Location } from "@opencode/schema/location"
 
@@ -277,7 +277,12 @@ export const make = (options: {
         // the Session degraded so later appends publish synchronously.
         const completed = yield* Effect.timeoutOption(
           Effect.gen(function* () {
-            while (session.flushed < target) yield* flushExclusive
+            while (session.flushed < target) {
+              // A failed batch stays buffered for the writer's own retry. Retry it here too,
+              // so a reader's barrier neither dies on a transient commit error nor returns as
+              // though the batch had committed. The timeout below is the only way out.
+              if (Exit.isFailure(yield* Effect.exit(flushExclusive))) yield* Effect.sleep("25 millis")
+            }
           }),
           "5 seconds",
         )

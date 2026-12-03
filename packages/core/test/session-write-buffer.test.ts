@@ -1,6 +1,8 @@
 import { describe, expect } from "bun:test"
 import { asc, eq } from "drizzle-orm"
-import { Deferred, Effect, Fiber } from "effect"
+import { Deferred, Effect, Fiber, Layer } from "effect"
+import { TestClock } from "effect/testing"
+import path from "path"
 import { Bus } from "@opencode/core/bus"
 import { Database } from "@opencode/core/database/database"
 import { AppNodeBuilder } from "@opencode/core/effect/app-node-builder"
@@ -22,7 +24,9 @@ import { Provider } from "@opencode/schema/provider"
 import { AbsolutePath } from "@opencode/schema/schema"
 import { SessionEvent } from "@opencode/schema/session-event"
 import { LayerNode } from "@opencode/util/effect/layer-node"
+import { Global } from "@opencode/util/global"
 import { testEffect } from "./lib/effect"
+import { tmpdirScoped } from "./fixture/tmpdir"
 
 const it = testEffect(
   AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node]), [
@@ -325,6 +329,141 @@ describe("session write buffer", () => {
       expect(batches.flat()).toContain(afterID!)
       expect(buffer.pending(sessionID).count).toBe(0)
     }),
+  )
+
+  it.effect("hard pressure partitions every accepted event into exactly one buffered or fallback commit", () =>
+    Effect.gen(function* () {
+      const { buffer, gate, batches } = yield* blockedBuffer()
+      const accepted: string[] = []
+      const fellBack: string[] = []
+      yield* Effect.forEach(
+        Array.from({ length: 2100 }, (_, index) => index),
+        (index) =>
+          Effect.gen(function* () {
+            const event = yield* buffer.append(sessionID, SessionEvent.Text.Delta, delta("x", index), {
+              fallback: (id) =>
+                Effect.sync(() => {
+                  fellBack.push(id)
+                  return { id, created: 0, type: SessionEvent.Text.Delta.type, data: delta("x", index) } as Event.Payload
+                }),
+            })
+            accepted.push(event.id)
+          }),
+        { discard: true },
+      )
+      // The writer is gated, so overflow starts at the per-session hard cap and only then.
+      expect(fellBack).toEqual(accepted.slice(2048))
+      expect(buffer.pending(sessionID).count).toBe(2048)
+      yield* Deferred.succeed(gate, undefined)
+      yield* buffer.flush
+      expect(batches).toEqual([2048])
+      expect(buffer.pending().count).toBe(0)
+      // Every accepted event was committed or fell back exactly once.
+      expect(accepted.length).toBe(2100)
+      expect(new Set([...accepted.slice(0, 2048), ...fellBack]).size).toBe(2100)
+    }),
+  )
+
+  it.effect("a timed-out barrier acknowledges nothing, and a later flush commits each event once", () =>
+    Effect.gen(function* () {
+      const { buffer, gate, batches } = yield* blockedBuffer()
+      const first = yield* buffer.append(sessionID, SessionEvent.Text.Delta, delta("a"))
+      const waiting = yield* Effect.forkScoped(buffer.barrier(sessionID))
+      yield* TestClock.adjust("5 seconds")
+      yield* Fiber.join(waiting)
+      // The batch is still uncommitted: the barrier returned by degrading, not by acking.
+      expect(batches).toEqual([])
+      expect(buffer.pending(sessionID).count).toBe(1)
+      expect(buffer.snapshot(sessionID).map((event) => event.id)).toEqual([first.id])
+      // The Session is now synchronous; new appends fall back rather than queue behind the writer.
+      const fellBack: string[] = []
+      const second = yield* buffer.append(sessionID, SessionEvent.Text.Delta, delta("b"), {
+        fallback: (id) =>
+          Effect.sync(() => {
+            fellBack.push(id)
+            return { id, created: 0, type: SessionEvent.Text.Delta.type, data: delta("b") } as Event.Payload
+          }),
+      })
+      expect(fellBack).toEqual([second.id])
+      yield* Deferred.succeed(gate, undefined)
+      yield* buffer.flush
+      expect(batches).toEqual([1])
+      expect(buffer.pending(sessionID).count).toBe(0)
+    }),
+  )
+
+  it.effect("a transient commit failure is retried and does not fail a waiting barrier", () =>
+    Effect.gen(function* () {
+      const committed: string[][] = []
+      let attempts = 0
+      const buffer = yield* SessionWriteBuffer.make({
+        commit: (items) =>
+          Effect.suspend(() => {
+            attempts++
+            if (attempts <= 2) return Effect.fail(new Error("transient commit failure"))
+            return Effect.sync(() => {
+              committed.push(items.map((item) => item.id))
+              return [] as Event.Payload[]
+            })
+          }),
+      })
+      const first = yield* buffer.append(sessionID, SessionEvent.Text.Delta, delta("a"))
+      const second = yield* buffer.append(sessionID, SessionEvent.Text.Delta, delta("b"))
+      const waiting = yield* Effect.forkScoped(buffer.barrier(sessionID))
+      for (let tick = 0; tick < 20 && attempts <= 2; tick++) {
+        yield* TestClock.adjust("25 millis")
+        yield* Effect.yieldNow
+      }
+      yield* Fiber.join(waiting)
+      expect(attempts).toBe(3)
+      expect(committed).toEqual([[first.id, second.id]])
+      expect(buffer.pending(sessionID).count).toBe(0)
+    }),
+  )
+})
+
+describe("file-backed write-buffer durability", () => {
+  /** A disposable WAL database: the read-only sidecar shows only committed rows. */
+  const withFileDatabase = <A, E>(body: Effect.Effect<A, E, Database.Service | Bus.Service>) =>
+    Effect.gen(function* () {
+      const tmp = yield* tmpdirScoped()
+      const layer = AppNodeBuilder.build(LayerNode.group([Database.node, Bus.node]), [
+        Database.node.replace(Database.configured({ path: path.join(tmp.path, "wal.db") })),
+        Bus.node.replace(Bus.configured({ persist: true })),
+        Global.node.replace(Global.layerWith({ data: tmp.path })),
+      ])
+      return yield* Effect.provide(Layer.fresh(layer))(body)
+    })
+
+  it.effect("an accepted durable event is invisible before commit and survives discard then recreate", () =>
+    withFileDatabase(
+      Effect.gen(function* () {
+        const bus = yield* Bus.Service
+        const database = yield* Database.Service
+        const id = Event.ID.make("evt_wal_durable_1")
+        const data = { sessionID, assistantMessageID: messageID }
+        const rows = () =>
+          database.read
+            .select({ id: EventTable.id, seq: EventTable.seq })
+            .from(EventTable)
+            .where(eq(EventTable.aggregate_id, sessionID))
+            .all()
+            .pipe(Effect.orDie)
+        yield* bus.publishDeferred(SessionEvent.Step.FirstToken, data, { id })
+        // The write is accepted into the buffer but not committed: the read sidecar must not see it.
+        expect(yield* rows()).toEqual([])
+        expect(bus.buffer.pendingDurable(sessionID)).toBe(true)
+        // A crash before the flush drops the buffered event; it never reached a durable ack.
+        yield* bus.buffer.discard(sessionID)
+        expect(yield* rows()).toEqual([])
+        expect(bus.buffer.pendingDurable(sessionID)).toBe(false)
+        // Recovery republishes the same deterministic id: exactly one row, at the first sequence.
+        yield* bus.publishDeferred(SessionEvent.Step.FirstToken, data, { id })
+        yield* bus.buffer.barrier(sessionID)
+        expect(yield* rows()).toEqual([{ id, seq: 0 }])
+        expect(bus.buffer.pendingDurable(sessionID)).toBe(false)
+      }),
+    ),
   )
 })
 
